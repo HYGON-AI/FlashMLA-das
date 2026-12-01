@@ -4,7 +4,11 @@
 
 enum class ModelType {
     V32,
-    MODEL1
+    MODEL1,
+    // 512 维 latent、**没有 rope 段**的 MLA（GLM-5.3-Flash: kv_lora_rank=512, qk_rope_head_dim=0）。
+    // KV 行宽 = 512 fp8 + 4×fp32 scale = 528 B，正好等于 sglang 的 kv_cache_dim==528 布局，
+    // 因此可以省掉 decode 前把 KV gather+up-convert 成 bf16 的那一步。
+    NOPE512
 };
 
 struct alignas(32) DecodingSchedMeta {

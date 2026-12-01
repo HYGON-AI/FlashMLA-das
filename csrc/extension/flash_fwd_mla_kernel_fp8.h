@@ -2886,11 +2886,28 @@ void run_flash_splitkv_fwd_mla_fp8(Flash_fwd_mla_params &params, cudaStream_t st
             HIP_LAUNCH_PARAM_END
         };
         dim3 grid(num_m_block, params.h, params.num_sm_parts);
-        std::string kernel_name = params.is_causal ?
-                "_ZN5flash32flash_fwd_splitkv_mla_kernel_fp8I34Flash_fwd_kernel_traits_mla_qkvfp8ILi576ELi16ELi64ELi4EN7cutlass12float_e4m3_tENS2_10bfloat16_tELi512EELb1ENS_22SharedStorageMLAFloat8IS5_EEEEv20Flash_fwd_mla_params":
-                "_ZN5flash32flash_fwd_splitkv_mla_kernel_fp8I34Flash_fwd_kernel_traits_mla_qkvfp8ILi576ELi16ELi64ELi4EN7cutlass12float_e4m3_tENS2_10bfloat16_tELi512EELb0ENS_22SharedStorageMLAFloat8IS5_EEEEv20Flash_fwd_mla_params";
-        hipFunction_t flash_mla_func;
-        status = hipModuleGetFunction(&flash_mla_func, fwd_module_sample, kernel_name.c_str());
+        // **原来硬编码 576 的 mangled name（ILi576E）**。512 的 kernel 编出来了
+        // 却查不到句柄，`hipModuleGetFunction` 失败后没检查返回值，
+        // 拿未初始化句柄 launch → 崩（实测 grid.z 打印垃圾值 3000719448）。
+        char kernel_name_buf[512];
+        snprintf(kernel_name_buf, sizeof(kernel_name_buf),
+                 "_ZN5flash32flash_fwd_splitkv_mla_kernel_fp8I34Flash_fwd_kernel"
+                 "_traits_mla_qkvfp8ILi%iELi16ELi64ELi4EN7hytlass12float_e4m3_t"
+                 "ENS2_10bfloat16_tELi512EELb%iENS_22SharedStorageMLAFloat8IS5_EEEE"
+                 "v20Flash_fwd_mla_params",
+                 Kernel_traits::kHeadDim, params.is_causal ? 1 : 0);
+        hipFunction_t flash_mla_func = nullptr;
+        status = hipModuleGetFunction(&flash_mla_func, fwd_module_sample, kernel_name_buf);
+        // 这个头文件里没有 TORCH_CHECK，用标准异常。
+        // **必须检查** —— 第一版没检查，拿 nullptr 去 launch，崩在 AQL 层，
+        // 只看到一个垃圾 grid.z（3000719448），完全看不出是"找不到 kernel"。
+        if (status != hipSuccess || flash_mla_func == nullptr) {
+            char msg[640];
+            snprintf(msg, sizeof(msg),
+                     "找不到 fp8 kernel 句柄（Headdim=%d, status=%d）: %s",
+                     (int)Kernel_traits::kHeadDim, (int)status, kernel_name_buf);
+            throw std::runtime_error(msg);
+        }
         status = hipModuleLaunchKernel(
             flash_mla_func,
             grid.x, grid.y, grid.z,
@@ -2920,30 +2937,42 @@ void run_flash_splitkv_fwd_mla_fp8(Flash_fwd_mla_params &params, cudaStream_t st
 
 template<typename T,typename To, int Headdim>
 void run_mha_fwd_splitkv_mla_fp8(Flash_fwd_mla_params &params,  cudaStream_t stream, bool is_with_cat) {
-    static_assert(Headdim == 576);
+    // 原为硬编码 576（DeepSeek DSA / V4.1）。GLM-5.3 的 d_qk=512 需要单独实例化，
+    // 而 API 层（csrc/api/dense_decode_kvfp8_hip.h:75）已允许 512 进来 ——
+    // 不放开这里，调用方按 API 契约传 512 会被 static_assert 挡住。
+    static_assert(Headdim == 576 || Headdim == 512,
+                  "只实例化过 576（DSA/V4.1）与 512（GLM-5.3）");
     FLASH_ASSERT(params.d_v == 512);
     FLASH_ASSERT(params.k_ptr == params.v_ptr);  // Shared_KV
+    // 诊断（D14）：512 路径 VMFault。先确认 smem 没超 64KB 上限。
+    if (getenv("FLASH_MLA_DEBUG_SMEM")) {
+        using _KT512 = Flash_fwd_kernel_traits_mla_qkvfp8<
+            Headdim, 16, 64, 4, hytlass::float_e4m3_t,
+            hytlass::bfloat16_t, 512, false>;
+        fprintf(stderr, "[DBG] Headdim=%d smem=%zu / 65536\n",
+                Headdim, sizeof(flash::SharedStorageMLAFloat8<_KT512>));
+    }
     // printf(" params.ngroups = %d \n", params.ngroups);
     if (is_with_cat) {
         if constexpr (std::is_same_v<T, hytlass::float_e4m3_t>) {
-            using Kernel_traits = Flash_fwd_kernel_traits_mla_qkvfp8<576, 16, 64, 4, T, To, 512, true>;
+            using Kernel_traits = Flash_fwd_kernel_traits_mla_qkvfp8<Headdim, 16, 64, 4, T, To, 512, true>;
             run_flash_splitkv_fwd_mla_fp8<Kernel_traits, flash::SharedStorageMLAFloat8<Kernel_traits>>(params, stream);
         } else {
             // q为bf16
-            using Kernel_traits = Flash_fwd_kernel_traits_mla_qkvfp8<576, 16, 64, 4, hytlass::float_e4m3_t, To, 512, true, T>;
+            using Kernel_traits = Flash_fwd_kernel_traits_mla_qkvfp8<Headdim, 16, 64, 4, hytlass::float_e4m3_t, To, 512, true, T>;
             run_flash_splitkv_fwd_mla_fp8<Kernel_traits, flash::SharedStorageMLAFloat8<Kernel_traits>>(params, stream);
         }
         return;
     }
     if constexpr (std::is_same_v<T, hytlass::float_e4m3_t>) {
         if (params.seqlen_q >= 32) {
-            using Kernel_traits = Flash_fwd_kernel_traits_mla_qkvfp8_TP1<576, 64, 64, 8, T, To, 512>;
+            using Kernel_traits = Flash_fwd_kernel_traits_mla_qkvfp8_TP1<Headdim, 64, 64, 8, T, To, 512>;
             run_flash_splitkv_fwd_mla_fp8_tp1<Kernel_traits, flash::SharedStorageMLAFloat8_TP1<Kernel_traits>>(params, stream);
         } else if (params.seqlen_q > 16) {
-            using Kernel_traits = Flash_fwd_kernel_traits_mla_qkvfp8_TP4<576, 32, 64, 4, T, To, 512>;
+            using Kernel_traits = Flash_fwd_kernel_traits_mla_qkvfp8_TP4<Headdim, 32, 64, 4, T, To, 512>;
             run_flash_splitkv_fwd_mla_fp8_tp4<Kernel_traits, flash::SharedStorageMLAFloat8_TP4<Kernel_traits>>(params, stream);
         } else {
-            using Kernel_traits = Flash_fwd_kernel_traits_mla_qkvfp8<576, 16, 64, 4, T, To, 512, false>;
+            using Kernel_traits = Flash_fwd_kernel_traits_mla_qkvfp8<Headdim, 16, 64, 4, T, To, 512, false>;
             run_flash_splitkv_fwd_mla_fp8<Kernel_traits, flash::SharedStorageMLAFloat8<Kernel_traits>>(params, stream);
             
         }
