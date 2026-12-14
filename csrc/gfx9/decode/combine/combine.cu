@@ -1,4 +1,3 @@
-#include "hcu_intrinsics.h"
 #include "combine.h"
 
 // #include <math_constants.h>
@@ -214,8 +213,8 @@ flash_fwd_mla_combine_kernel(const CombineParams params) {
         for (int i = 0; i < ELEMS_PER_THREAD; ++i) {
             if constexpr(std::is_same_v<hytlass::bfloat16_t, ElementT>) {
                 #if defined(__gfx938__)
-                auto d0 = flash::pack_bf16(result[i].x, result[i].y);
-                auto d1 = flash::pack_bf16(result[i].z, result[i].w);
+                auto d0 =  __builtin_hcu_cvt_pk_bf16_f32(0, result[i].x, 0, result[i].y, 0);
+                auto d1 =  __builtin_hcu_cvt_pk_bf16_f32(0, result[i].z, 0, result[i].w, 0);
                 auto res0 = reinterpret_cast<result_type const &>(d0);
                 auto res1 = reinterpret_cast<result_type const &>(d1);
                 o_ptr[i * 4] = res0[0]; 

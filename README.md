@@ -89,16 +89,6 @@ git submodule update --init --recursive
 pip install -v .
 ```
 
-By default, FlashMLA builds for `gfx938`, `gfx936` and `gfx928`. To select a
-subset, set PyTorch's `PYTORCH_ROCM_ARCH` (for example, `gfx936` or
-`gfx936;gfx938`). For a BW1000 host that requires Code Object V5, build
-against the installed HCU PyTorch with
-
-```bash
-PYTORCH_ROCM_ARCH=gfx936 FLASH_MLA_OPT=1 FLASH_MLA_CODE_OBJECT_VERSION=5 \
-  python -m pip install -v --no-build-isolation --no-deps .
-```
-
 The [HYTLASS dependency](https://github.com/HYGON-AI/hytlass) is pinned at commit
 `4fad709bb75d1854daca5c3343886b4e2cc2da74` in `csrc/hytlass`, with branch
 `release` configured in `.gitmodules`. If the submodule is missing, `setup.py`

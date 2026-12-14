@@ -31,10 +31,12 @@ def get_features_args():
     return features_args
 
 def get_arch_flags():
-    # An explicit --offload-arch makes BuildExtension ignore PYTORCH_ROCM_ARCH.
+    # Explicit offload flags would override PyTorch's PYTORCH_ROCM_ARCH selection.
     if os.getenv("PYTORCH_ROCM_ARCH"):
         return []
-    return ["--offload-arch=gfx938,gfx936,gfx928"]
+    arch_flags = []
+    arch_flags.append("--offload-arch=gfx938,gfx936,gfx928")
+    return arch_flags
 
 def get_code_object_version():
     override = os.getenv("FLASH_MLA_CODE_OBJECT_VERSION")

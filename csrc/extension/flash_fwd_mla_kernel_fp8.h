@@ -1,4 +1,3 @@
-#include "hcu_intrinsics.h"
 #include "hytlass_ext.h"
 #include "flash_fwd_mla_kernel.h"
 
@@ -1193,8 +1192,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938(co
 
 }
 
-
-
+// AICC checks the gfx938-only builtins in these templates even before instantiation.
+#if defined(__gfx938__)
 template<typename Kernel_traits, bool Is_causal, typename SharedStorage>
 __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP1(const Flash_fwd_mla_params &params,
                                                                    const int bidb, const int bidh, const int m_block,
@@ -1261,17 +1260,17 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
     auto q_lds_addr = reinterpret_cast<size_t>(sQ.data().get() + ((warp_id) / 4) * 64 * 64 + (warp_id % 4) * 16 * 64) | 0x80000000;
     if (m_block * kBlockM + ((warp_id) % 4) * 16 < params.seqlen_q)
     {
-        flash::load_matrix_64x16_b8<0>(gQ_rscr, q_lds_addr);
+        __builtin_hcu_matrix_load_64x16_b8(gQ_rscr, (__attribute__((address_space(3))) char*)(q_lds_addr), 0, 1, 1, 0, 0);
         q_lds_addr += 64*128;
-        flash::load_matrix_64x16_b8<128>(gQ_rscr, q_lds_addr);
+        __builtin_hcu_matrix_load_64x16_b8(gQ_rscr, (__attribute__((address_space(3))) char*)(q_lds_addr), 128, 1, 1, 0, 0);
         q_lds_addr += 64*128;
-        flash::load_matrix_64x16_b8<256>(gQ_rscr, q_lds_addr);
+        __builtin_hcu_matrix_load_64x16_b8(gQ_rscr, (__attribute__((address_space(3))) char*)(q_lds_addr), 256, 1, 1, 0, 0);
         q_lds_addr += 64*128;
-        flash::load_matrix_64x16_b8<384>(gQ_rscr, q_lds_addr);
+        __builtin_hcu_matrix_load_64x16_b8(gQ_rscr, (__attribute__((address_space(3))) char*)(q_lds_addr), 256+128, 1, 1, 0, 0);
         q_lds_addr += 64*128;
         if (warp_id < 4)
         {
-            flash::load_matrix_64x16_b8<512>(gQ_rscr, q_lds_addr);
+            __builtin_hcu_matrix_load_64x16_b8(gQ_rscr, (__attribute__((address_space(3))) char*)(q_lds_addr), 512, 1, 1, 0, 0);
         } 
         else 
         {
@@ -1414,17 +1413,17 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
         if (n_block * kBlockN + ((warp_id) % 4) * 16 < seqlen_k)
         {
             k_lds_addr |= 0x80000000;
-            flash::load_matrix_64x16_b8<0>(gK_rscr, k_lds_addr);
+            __builtin_hcu_matrix_load_64x16_b8(gK_rscr, (__attribute__((address_space(3))) char*)(k_lds_addr), 0, 1, 1, 0, 0);
             k_lds_addr += 64 * 128;
-            flash::load_matrix_64x16_b8<128>(gK_rscr, k_lds_addr);
+            __builtin_hcu_matrix_load_64x16_b8(gK_rscr, (__attribute__((address_space(3))) char*)(k_lds_addr), 128, 1, 1, 0, 0);
             k_lds_addr += 64 * 128;
-            flash::load_matrix_64x16_b8<256>(gK_rscr, k_lds_addr);
+            __builtin_hcu_matrix_load_64x16_b8(gK_rscr, (__attribute__((address_space(3))) char*)(k_lds_addr), 256, 1, 1, 0, 0);
             k_lds_addr += 64 * 128;
-            flash::load_matrix_64x16_b8<384>(gK_rscr, k_lds_addr);
+            __builtin_hcu_matrix_load_64x16_b8(gK_rscr, (__attribute__((address_space(3))) char*)(k_lds_addr), 256+128, 1, 1, 0, 0);
             k_lds_addr += 64 * 128;
             if (warp_id < 4)
             {
-                flash::load_matrix_64x16_b8<512>(gK_rscr, k_lds_addr);
+                __builtin_hcu_matrix_load_64x16_b8(gK_rscr, (__attribute__((address_space(3))) char*)(k_lds_addr), 512, 1, 1, 0, 0);
             }
             else
             {
@@ -1786,8 +1785,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
                     {
                         col = (tidx % 64 / 16) * 16 + n * 128 + (warpid / 4) * 64;
                         {
-                            auto d0 = flash::pack_bf16(acco_f32[n* 4 + 0].x, acco_f32[n * 4 + 1].x);
-                            auto d1 = flash::pack_bf16(acco_f32[n* 4 + 2].x, acco_f32[n * 4 + 3].x);
+                            auto d0 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 0].x, 0,  acco_f32[n * 4 + 1].x, 0);
+                            auto d1 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 2].x, 0,  acco_f32[n * 4 + 3].x, 0);
                             auto res0 = reinterpret_cast<result_type const &>(d0);
                             auto res1 = reinterpret_cast<result_type const &>(d1);
 
@@ -1798,8 +1797,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
                             col += 4;
                         }
                         {
-                            auto d0 = flash::pack_bf16(acco_f32[n* 4 + 0].y, acco_f32[n * 4 + 1].y);
-                            auto d1 = flash::pack_bf16(acco_f32[n* 4 + 2].y, acco_f32[n * 4 + 3].y);
+                            auto d0 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 0].y, 0,  acco_f32[n * 4 + 1].y, 0);
+                            auto d1 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 2].y, 0,  acco_f32[n * 4 + 3].y, 0);
                             auto res0 = reinterpret_cast<result_type const &>(d0);
                             auto res1 = reinterpret_cast<result_type const &>(d1);
 
@@ -1810,8 +1809,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
                             col += 4;
                         }
                         {
-                            auto d0 = flash::pack_bf16(acco_f32[n* 4 + 0].z, acco_f32[n * 4 + 1].z);
-                            auto d1 = flash::pack_bf16(acco_f32[n* 4 + 2].z, acco_f32[n * 4 + 3].z);
+                            auto d0 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 0].z, 0,  acco_f32[n * 4 + 1].z, 0);
+                            auto d1 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 2].z, 0,  acco_f32[n * 4 + 3].z, 0);
                             auto res0 = reinterpret_cast<result_type const &>(d0);
                             auto res1 = reinterpret_cast<result_type const &>(d1);
 
@@ -1822,8 +1821,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
                             col += 4;
                         }
                         {
-                            auto d0 = flash::pack_bf16(acco_f32[n* 4 + 0].w, acco_f32[n * 4 + 1].w);
-                            auto d1 = flash::pack_bf16(acco_f32[n* 4 + 2].w, acco_f32[n * 4 + 3].w);
+                            auto d0 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 0].w, 0,  acco_f32[n * 4 + 1].w, 0);
+                            auto d1 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 2].w, 0,  acco_f32[n * 4 + 3].w, 0);
                             auto res0 = reinterpret_cast<result_type const &>(d0);
                             auto res1 = reinterpret_cast<result_type const &>(d1);
 
@@ -2401,8 +2400,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
                     {
                         col = (tidx % 64 / 16) * 16 + n * 128 + (warpid / 2) * 64;
                         {
-                            auto d0 = flash::pack_bf16(acco_f32[n* 4 + 0].x, acco_f32[n * 4 + 1].x);
-                            auto d1 = flash::pack_bf16(acco_f32[n* 4 + 2].x, acco_f32[n * 4 + 3].x);
+                            auto d0 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 0].x, 0,  acco_f32[n * 4 + 1].x, 0);
+                            auto d1 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 2].x, 0,  acco_f32[n * 4 + 3].x, 0);
                             auto res0 = reinterpret_cast<result_type const &>(d0);
                             auto res1 = reinterpret_cast<result_type const &>(d1);
 
@@ -2413,8 +2412,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
                             col += 4;
                         }
                         {
-                            auto d0 = flash::pack_bf16(acco_f32[n* 4 + 0].y, acco_f32[n * 4 + 1].y);
-                            auto d1 = flash::pack_bf16(acco_f32[n* 4 + 2].y, acco_f32[n * 4 + 3].y);
+                            auto d0 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 0].y, 0,  acco_f32[n * 4 + 1].y, 0);
+                            auto d1 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 2].y, 0,  acco_f32[n * 4 + 3].y, 0);
                             auto res0 = reinterpret_cast<result_type const &>(d0);
                             auto res1 = reinterpret_cast<result_type const &>(d1);
 
@@ -2425,8 +2424,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
                             col += 4;
                         }
                         {
-                            auto d0 = flash::pack_bf16(acco_f32[n* 4 + 0].z, acco_f32[n * 4 + 1].z);
-                            auto d1 = flash::pack_bf16(acco_f32[n* 4 + 2].z, acco_f32[n * 4 + 3].z);
+                            auto d0 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 0].z, 0,  acco_f32[n * 4 + 1].z, 0);
+                            auto d1 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 2].z, 0,  acco_f32[n * 4 + 3].z, 0);
                             auto res0 = reinterpret_cast<result_type const &>(d0);
                             auto res1 = reinterpret_cast<result_type const &>(d1);
 
@@ -2437,8 +2436,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
                             col += 4;
                         }
                         {
-                            auto d0 = flash::pack_bf16(acco_f32[n* 4 + 0].w, acco_f32[n * 4 + 1].w);
-                            auto d1 = flash::pack_bf16(acco_f32[n* 4 + 2].w, acco_f32[n * 4 + 3].w);
+                            auto d0 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 0].w, 0,  acco_f32[n * 4 + 1].w, 0);
+                            auto d1 = __builtin_hcu_cvt_pk_bf16_f32(0,  acco_f32[n* 4 + 2].w, 0,  acco_f32[n * 4 + 3].w, 0);
                             auto res0 = reinterpret_cast<result_type const &>(d0);
                             auto res1 = reinterpret_cast<result_type const &>(d1);
 
@@ -2598,6 +2597,7 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_gfx938_TP
     //     store_float8<Kernel_traits, true>(params, bidb, bidh, m_block, n_split_idx, shared_storage, acc_o, softmax, descale_k, scale_softmax);
 
 }
+#endif  // defined(__gfx938__)
 
 template<typename Kernel_traits, bool Is_causal, typename SharedStorage>
 __global__ void __launch_bounds__(Kernel_traits::kNThreads, 1)

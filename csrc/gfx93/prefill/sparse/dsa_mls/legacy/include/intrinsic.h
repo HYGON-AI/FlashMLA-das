@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 #pragma once
-#include "hcu_intrinsics.h"
 #include <vector>
 #include "hip/hip_runtime.h"
 #include "hip/hip_fp16.h"
@@ -780,7 +779,7 @@ inline __host__ __device__ auto DownCastPair<float, half_t>(const vec2_Element<f
 template<>
 inline __host__ __device__ auto DownCastPair<float, bhalf_t>(const vec2_Element<float>& source) {
 #if defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
-    auto result = flash::pack_bf16(source[0], source[1]);
+    auto result = __builtin_hcu_cvt_pk_bf16_f32(source[0], source[1], false/*clamp*/);
     return *(vec2_Element<bhalf_t>*)(&result);
 #else
     vec2_Element<bhalf_t> result;
@@ -810,7 +809,7 @@ inline __host__ __device__ auto DownCastPairNoPack<float, half_t>(const float sr
 template<>
 inline __host__ __device__ auto DownCastPairNoPack<float, bhalf_t>(const float src0, const float src1) {
 #if defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
-    auto result = flash::pack_bf16(src0, src1);
+    auto result = __builtin_hcu_cvt_pk_bf16_f32(src0, src1, false/*clamp*/);
     return *(vec2_Element<bhalf_t>*)(&result);
 #else
     vec2_Element<bhalf_t> result;
