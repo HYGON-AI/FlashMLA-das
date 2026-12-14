@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hcu_intrinsics.h"
 #include "hytlass_ext.h"
 
 #include "config.h"
@@ -482,8 +483,8 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         for (int i = 0; i < 4; i++)
         {
             #if defined(__gfx938__)
-            p[i].data_32[0] =  __builtin_hcu_cvt_pk_bf16_f32(0, scores(0, i * 4), 0, scores(0, i * 4 + 1), 0);
-            p[i].data_32[1] =  __builtin_hcu_cvt_pk_bf16_f32(0, scores(0, i * 4 + 2), 0, scores(0, i * 4 + 3), 0);
+            p[i].data_32[0] = flash::pack_bf16(scores(0, i * 4), scores(0, i * 4 + 1));
+            p[i].data_32[1] = flash::pack_bf16(scores(0, i * 4 + 2), scores(0, i * 4 + 3));
             #else
             p[i].data[0] = float2bf16(scores(0, i * 4));
             p[i].data[1] = float2bf16(scores(0, i * 4 + 1));
@@ -770,13 +771,13 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
                     #if defined(__gfx938__)
                     Bf16_storage res;
                     col = (lane_idx / 16) * 8 + ni * 32 ;
-                    res.data_32[0] =  __builtin_hcu_cvt_pk_bf16_f32(0, maybe_apply_attn_sink(acco_f32[ni * 2][0]), 0, maybe_apply_attn_sink(acco_f32[ni * 2 + 1][0]), 0);
+                    res.data_32[0] = flash::pack_bf16(maybe_apply_attn_sink(acco_f32[ni * 2][0]), maybe_apply_attn_sink(acco_f32[ni * 2 + 1][0]));
 
-                    res.data_32[1] =  __builtin_hcu_cvt_pk_bf16_f32(0, maybe_apply_attn_sink(acco_f32[ni * 2][1]), 0, maybe_apply_attn_sink(acco_f32[ni * 2 + 1][1]), 0);
+                    res.data_32[1] = flash::pack_bf16(maybe_apply_attn_sink(acco_f32[ni * 2][1]), maybe_apply_attn_sink(acco_f32[ni * 2 + 1][1]));
 
-                    res.data_32[2] =  __builtin_hcu_cvt_pk_bf16_f32(0, maybe_apply_attn_sink(acco_f32[ni * 2][2]), 0, maybe_apply_attn_sink(acco_f32[ni * 2 + 1][2]), 0);
+                    res.data_32[2] = flash::pack_bf16(maybe_apply_attn_sink(acco_f32[ni * 2][2]), maybe_apply_attn_sink(acco_f32[ni * 2 + 1][2]));
 
-                    res.data_32[3] =  __builtin_hcu_cvt_pk_bf16_f32(0, maybe_apply_attn_sink(acco_f32[ni * 2][3]), 0, maybe_apply_attn_sink(acco_f32[ni * 2 + 1][3]), 0);
+                    res.data_32[3] = flash::pack_bf16(maybe_apply_attn_sink(acco_f32[ni * 2][3]), maybe_apply_attn_sink(acco_f32[ni * 2 + 1][3]));
                     
                     *(__fp16x8_t*)(&gO(row, col)) = res.data_128;
 
@@ -1354,7 +1355,7 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
                     for (int ei = 0; ei < 4; ei++)
                     {
                         #if defined(__gfx938__)
-                        auto d =  __builtin_hcu_cvt_pk_bf16_f32(0, acc_o(ei, mi, ni), 0, acc_o(ei + 4, mi, ni), 0);
+                        auto d = flash::pack_bf16(acc_o(ei, mi, ni), acc_o(ei + 4, mi, ni));
                         auto res = reinterpret_cast<result_type const &>(d);
                         #else
                         result_type res;

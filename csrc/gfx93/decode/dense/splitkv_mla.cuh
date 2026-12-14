@@ -1,3 +1,4 @@
+#include "hcu_intrinsics.h"
 #include "hytlass_ext.h"
 #include <hytlass/hytlass.h>
 
@@ -2329,8 +2330,8 @@ flash_fwd_splitkv_mla_block_m_64_kernel(const DenseAttnDecodeParams params) {
         for (int i = 0; i < 4; i++)
         {
             #if defined(__gfx938__)
-            p[i].data_32[0] =  __builtin_hcu_cvt_pk_bf16_f32(0, scores(0, i * 4), 0, scores(0, i * 4 + 1), 0);
-            p[i].data_32[1] =  __builtin_hcu_cvt_pk_bf16_f32(0, scores(0, i * 4 + 2), 0, scores(0, i * 4 + 3), 0);
+            p[i].data_32[0] = flash::pack_bf16(scores(0, i * 4), scores(0, i * 4 + 1));
+            p[i].data_32[1] = flash::pack_bf16(scores(0, i * 4 + 2), scores(0, i * 4 + 3));
             #else
             p[i].data[0] = float2bf16(scores(0, i * 4));
             p[i].data[1] = float2bf16(scores(0, i * 4 + 1));
@@ -2522,13 +2523,13 @@ flash_fwd_splitkv_mla_block_m_64_kernel(const DenseAttnDecodeParams params) {
                         #if defined(__gfx938__)
                         Bf16_storage res;
                         col = (lane_idx / 16) * 8 + ni * 32 ;
-                        res.data_32[0] =  __builtin_hcu_cvt_pk_bf16_f32(0, acco_f32[ni * 2][0], 0, acco_f32[ni * 2 + 1][0], 0);
+                        res.data_32[0] = flash::pack_bf16(acco_f32[ni * 2][0], acco_f32[ni * 2 + 1][0]);
 
-                        res.data_32[1] =  __builtin_hcu_cvt_pk_bf16_f32(0, acco_f32[ni * 2][1], 0, acco_f32[ni * 2 + 1][1], 0);
+                        res.data_32[1] = flash::pack_bf16(acco_f32[ni * 2][1], acco_f32[ni * 2 + 1][1]);
 
-                        res.data_32[2] =  __builtin_hcu_cvt_pk_bf16_f32(0, acco_f32[ni * 2][2], 0, acco_f32[ni * 2 + 1][2], 0);
+                        res.data_32[2] = flash::pack_bf16(acco_f32[ni * 2][2], acco_f32[ni * 2 + 1][2]);
 
-                        res.data_32[3] =  __builtin_hcu_cvt_pk_bf16_f32(0, acco_f32[ni * 2][3], 0, acco_f32[ni * 2 + 1][3], 0);
+                        res.data_32[3] = flash::pack_bf16(acco_f32[ni * 2][3], acco_f32[ni * 2 + 1][3]);
                         
                         *(__fp16x8_t*)(&gOaccum(row, col)) = res.data_128;
 

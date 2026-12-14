@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hcu_intrinsics.h"
 #include "hytlass_ext.h"
 
 #include "splitkv_mla.h"
@@ -617,7 +618,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::compute
                         for (int i = 0; i < 4; i ++) {
 
                             #if defined(__gfx938__)
-                            auto d =  __builtin_hcu_cvt_pk_bf16_f32(0, acc_o(i, mi, ni), 0, acc_o(i + 4, mi, ni), 0);
+                            auto d = flash::pack_bf16(acc_o(i, mi, ni), acc_o(i + 4, mi, ni));
                             auto res = reinterpret_cast<result_type const &>(d);
                             #else
                             result_type res;
