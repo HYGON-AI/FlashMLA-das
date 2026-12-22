@@ -174,7 +174,8 @@ aicc_flags = [
     "-mllvm=-amdgpu-early-inline-all=true",
     "-mllvm=-amdgpu-function-calls=false",
     "-fno-finite-math-only",
-    "--gpu-max-threads-per-block=256"
+    "--gpu-max-threads-per-block=256",
+    "-Wno-missing-template-arg-list-after-template-kw"
 ]
 
 
@@ -206,20 +207,53 @@ ext_modules.append(
             
             # # gfx93 sparse decode
             "csrc/gfx93/decode/sparse_fp8/instantiations/model1_persistent_h16.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/model1_persistent_h32.cu",
             "csrc/gfx93/decode/sparse_fp8/instantiations/model1_persistent_h64.cu",
             "csrc/gfx93/decode/sparse_fp8/instantiations/model1_persistent_h128.cu",
             "csrc/gfx93/decode/sparse_fp8/instantiations/v32_persistent_h16.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/v32_persistent_h32.cu",
             "csrc/gfx93/decode/sparse_fp8/instantiations/v32_persistent_h64.cu",
             "csrc/gfx93/decode/sparse_fp8/instantiations/v32_persistent_h128.cu",
+            # V32 with the 64 RoPE dims quantized to e4m3 (608-byte token row).
+            "csrc/gfx93/decode/sparse_fp8/instantiations/rfp8_persistent_h16.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/rfp8_persistent_h32.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/rfp8_persistent_h64.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/rfp8_persistent_h128.cu",
+            # MODEL1 (512-dim) with the RoPE dims quantized (528-byte token row).
+            "csrc/gfx93/decode/sparse_fp8/instantiations/m1rfp8_persistent_h16.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/m1rfp8_persistent_h32.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/m1rfp8_persistent_h64.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/m1rfp8_persistent_h128.cu",
+            # Same, but with MODEL1's e8m0 encoding for the RoPE scale (520-byte token row).
+            "csrc/gfx93/decode/sparse_fp8/instantiations/m1re8m0_persistent_h16.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/m1re8m0_persistent_h32.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/m1re8m0_persistent_h64.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/m1re8m0_persistent_h128.cu",
             "csrc/gfx93/decode/sparse_bf16_dsa/fwd.cu",
 
             # # gfx93 sparse prefill
             "csrc/gfx93/prefill/sparse/fwd.cu",
+            "csrc/gfx93/prefill/sparse/dsa_mls/resident512.cu",
+            "csrc/gfx93/prefill/sparse/dsa_mls/resident512_small.cu",
+            "csrc/gfx93/prefill/sparse/phase1_gfx936_reusewide.cu",
             "csrc/gfx93/prefill/sparse/instantiations/phase1_k512.cu",
             "csrc/gfx93/prefill/sparse/instantiations/phase1_k512_topklen.cu",
             "csrc/gfx93/prefill/sparse/instantiations/phase1_k576.cu",
             "csrc/gfx93/prefill/sparse/instantiations/phase1_k576_topklen.cu",
             "csrc/gfx93/prefill/sparse/dsa_mls/fwd.cu",
+
+            # # gfx93 MSA 128 (self-contained pass on top of DSA / MLA)
+            "csrc/gfx93/msa/stage1/msa128_stage1_page_max.cu",
+            "csrc/gfx93/msa/stage1/msa128_stage1_prefill_bf16_gfx938.cu",
+            "csrc/gfx93/msa/stage1/msa128_stage1_prefill_fp8_gfx938.cu",
+            "csrc/gfx93/msa/stage1/msa128_stage1_decode_bf16_gfx938.cu",
+            "csrc/gfx93/msa/stage1/msa128_stage1_decode_fp8_gfx938.cu",
+            "csrc/gfx93/msa/stage2/msa128_stage2_topk.cu",
+            "csrc/gfx93/msa/stage2/msa128_expand.cu",
+            "csrc/gfx93/msa/stage2/msa128_verify.cu",
+            "csrc/gfx93/msa/stage3/msa128_stage3.cu",
+            "csrc/gfx93/msa/stage3/msa128_combine.cu",
+            "csrc/gfx93/msa/stage3/msa128_verify_spans.cu",
 
             "csrc/extension/flash_fwd_mla_bf16_gfx936.cu",
             "csrc/extension/flash_fwd_mla_fp16_gfx936.cu",

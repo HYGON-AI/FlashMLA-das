@@ -47,6 +47,20 @@ struct LocalArch {
         const auto base = arch_name.substr(0, arch_name.find(':'));
         return base == "gfx938";
     }
+
+    bool is_gfx928() const {
+        const auto base = arch_name.substr(0, arch_name.find(':'));
+        return base == "gfx928";
+    }
+
+    bool is_gfx92a() const {
+        const auto base = arch_name.substr(0, arch_name.find(':'));
+        return base == "gfx92a";
+    }
+
+    bool is_gfx92x() const {
+        return is_gfx928() || is_gfx92a();
+    }
 };
 
 static int int64_stride_to_int(int64_t stride) {
@@ -445,7 +459,7 @@ run(
     int d_v,
     float sm_scale) {
     LocalArch arch;
-    if (arch.is_gfx936()) {
+    if (arch.is_gfx936() || arch.is_gfx92x()) {
         return run_gfx936_prefill_kernel_decode(
             q, kv, indices, topk_length, attn_sink,
             tile_scheduler_metadata, num_splits,
@@ -544,13 +558,6 @@ run(
     const int64_t padded_extra_k_tokens = has_extra ? static_cast<int64_t>(extra_kv->size(0)) * extra_kv->size(1) : 0;
     const bool decode_use_c_load = padded_k_tokens > kBufferLoadPaddedTokenLimit ||
                                    padded_extra_k_tokens > kBufferLoadPaddedTokenLimit;
-    int requested_num_splits = default_num_splits(b, s_q, h_q, topk, extra_topk, decode_use_c_load);
-    if (auto forced_num_splits = force_num_splits_for_tuning(); forced_num_splits.has_value()) {
-        requested_num_splits = forced_num_splits.value();
-    }
-    TORCH_CHECK(requested_num_splits >= 1 && requested_num_splits <= arch.num_sms,
-                "DSA BF16 sparse decode requires 1 <= num_splits <= num_sms");
-
     Flash_fwd_mla_params_dsa params;
     std::memset(&params, 0, sizeof(params));
     params.layout = 1;
@@ -621,12 +628,42 @@ run(
     params.is_seqlens_k_cumulative = false;
     params.splitkv_use_meta_dispatch = false;
     params.decode_use_c_load = decode_use_c_load;
-    params.num_splits = requested_num_splits;
-    params.splitkv_use_fp32_as_accum = params.num_splits > 1;
+    params.num_splits = 1;
+    params.splitkv_use_fp32_as_accum = false;
     params.tile_scheduler_metadata_ptr = nullptr;
     params.num_splits_ptr = nullptr;
     params.num_sm_parts = params.num_splits;
     params.partition_size = topk + params.extra_topk;
+    if (!num_splits.has_value() && !force_num_splits_for_tuning().has_value() &&
+        std::getenv("FLASH_MLA_DISABLE_DSA_MLS_PREFILL") == nullptr) {
+        // MLS idxen addresses records; the legacy byte-offset limit does not apply.
+        auto resident_params = params;
+        resident_params.decode_use_c_load = false;
+        const int splits = gfx93::fwd::dsa_mls::resident512_decode_splits(resident_params);
+        if (splits != 0) {
+            const int64_t rows = int64_t(b) * s_q;
+            at::Tensor workspace;
+            float* workspace_ptr = nullptr;
+            if (splits > 1) {
+                workspace = torch::empty({int64_t(splits) * rows * (64 * 512 + 128)}, opts.dtype(at::kFloat));
+                workspace_ptr = workspace.data_ptr<float>();
+            }
+            auto stream = reinterpret_cast<hipStream_t>(at::cuda::getCurrentCUDAStream().stream());
+            gfx93::fwd::dsa_mls::run_resident512_decode(resident_params, workspace_ptr, splits, stream);
+            return {out, lse, tile_scheduler_metadata, num_splits};
+        }
+    }
+
+    // Compatibility scheduling is needed only when the resident MLS route declines.
+    int requested_num_splits = default_num_splits(b, s_q, h_q, topk, extra_topk, decode_use_c_load);
+    if (auto forced_num_splits = force_num_splits_for_tuning(); forced_num_splits.has_value()) {
+        requested_num_splits = forced_num_splits.value();
+    }
+    TORCH_CHECK(requested_num_splits >= 1 && requested_num_splits <= arch.num_sms,
+                "DSA BF16 sparse decode requires 1 <= num_splits <= num_sms");
+    params.num_splits = requested_num_splits;
+    params.splitkv_use_fp32_as_accum = params.num_splits > 1;
+    params.num_sm_parts = params.num_splits;
     if (params.num_splits > 1) {
         params.partition_size = std::max(64, (params.partition_size + params.num_splits - 1) / params.num_splits);
         params.partition_size = ((params.partition_size + 63) / 64) * 64;

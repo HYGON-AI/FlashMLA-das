@@ -237,7 +237,7 @@ def get_gcn_arch_name() -> str:
     return GPU_ARCH.split(':')[0]
 
 if __name__ == "__main__":
-    if get_gcn_arch_name() == "gfx928":
+    if get_gcn_arch_name() == "gfx928" or get_gcn_arch_name() == "gfx92a":
         print("[WARNING] gfx928 architecture is not supported.")
         exit(0)
     parser = argparse.ArgumentParser()

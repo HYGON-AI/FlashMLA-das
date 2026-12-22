@@ -17,6 +17,10 @@ bool should_run(const SparseAttnFwdParams& params) {
     return detail::should_run(params);
 }
 
+bool can_run_qk_fp8(const SparseAttnFwdParams& params) {
+    return detail::can_run_qk_fp8(params);
+}
+
 void run(const SparseAttnFwdParams& params) {
     Flash_fwd_mla_params_dsa kernel_params = detail::make_kernel_params(params);
     hipStream_t stream = reinterpret_cast<hipStream_t>(params.stream);

@@ -171,7 +171,7 @@ def test_flash_mla(t: TestParam):
 
     out_ans, lse_ans = run_flash_mla()
     out_ref, lse_ref = reference_torch(cache_seqlens, block_table, q, blocked_k, t.dv, t.is_causal)
-    if get_gcn_arch_name() == "gfx928":
+    if get_gcn_arch_name() == "gfx928" or get_gcn_arch_name() == "gfx92a":
         lse_abs_diff = (lse_ans - lse_ref).max().abs().item()
         out_abs_diff =  (out_ref - out_ans).max().abs().item()
         print("lse_abs_diff ", lse_abs_diff, out_abs_diff)

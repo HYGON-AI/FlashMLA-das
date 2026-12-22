@@ -17,6 +17,42 @@ class TestTarget(enum.Enum):
 def is_decode_bf16_kvcache() -> bool:
     return os.environ.get("FLASH_MLA_DECODE_BF16", "").lower() in ["1", "true", "yes", "y", "bf16"]
 
+def is_rope_fp8_kvcache() -> bool:
+    # 608 B RoPE-FP8 KV cache (ModelType::V32_ROPE_FP8) instead of the 656 B V32 layout.
+    return os.environ.get("FLASH_MLA_ROPE_FP8_KV", "").lower() in ["1", "true", "yes", "y"]
+
+def is_model1_rope_fp8_kvcache() -> bool:
+    # 528 B RoPE-FP8 KV cache (ModelType::MODEL1_ROPE_FP8) instead of the 584 B MODEL1 layout.
+    return os.environ.get("FLASH_MLA_MODEL1_ROPE_FP8_KV", "").lower() in ["1", "true", "yes", "y"]
+
+def is_model1_rope_e8m0_kvcache() -> bool:
+    # 520 B e8m0-RoPE KV cache (ModelType::MODEL1_ROPE_E8M0), the V4.1-route variant.
+    return os.environ.get("FLASH_MLA_MODEL1_ROPE_E8M0_KV", "").lower() in ["1", "true", "yes", "y"]
+
+def get_fp8_kvcache_layout(d_qk: int) -> quant.FP8KVCacheLayout:
+    """
+    FP8 KV cache layout used for a testcase.
+
+    d_qk == 576 defaults to the historical V32 layout (656 B, bf16 RoPE); setting
+    FLASH_MLA_ROPE_FP8_KV=1 selects the RoPE-FP8 layout (608 B, e4m3 RoPE with one
+    fp32 scale per token).
+    d_qk == 512 selects, by env var, one of:
+      FLASH_MLA_MODEL1_ROPE_E8M0_KV=1 -> MODEL1_ROPE_E8M0 (520 B, e8m0 RoPE scale)
+      FLASH_MLA_MODEL1_ROPE_FP8_KV=1  -> MODEL1_ROPE_FP8  (528 B, fp32 RoPE scale)
+      neither                         -> MODEL1           (584 B, bf16 RoPE)
+    E8M0 has the highest priority.
+    """
+    if d_qk == 576:
+        if is_rope_fp8_kvcache():
+            return quant.FP8KVCacheLayout.V32_ROPE_FP8
+        return quant.FP8KVCacheLayout.V32_FP8Sparse
+    assert d_qk == 512
+    if is_model1_rope_e8m0_kvcache():
+        return quant.FP8KVCacheLayout.MODEL1_ROPE_E8M0
+    if is_model1_rope_fp8_kvcache():
+        return quant.FP8KVCacheLayout.MODEL1_ROPE_FP8
+    return quant.FP8KVCacheLayout.MODEL1_FP8Sparse
+
 @dataclasses.dataclass
 class ExtraTestParamForDecode:
     b: int
@@ -165,8 +201,10 @@ def generate_testcase(t: TestParam) -> Testcase:
     if t.have_topk_length:
         topk_length = torch.randint(0, max(t.topk + 1, 64), (t.s_q, ), dtype=torch.int32, device=q.device).clamp_max(t.topk)
 
-    q = kk.non_contiguousify(q)
-    kv = kk.non_contiguousify(kv)
+    # FLASH_MLA_TEST_CONTIG_QKV=1：q/kv 保持连续布局（fp8 量化 kernel 与 dsa_mls 的 stride 假设需要）
+    if os.environ.get("FLASH_MLA_TEST_CONTIG_QKV", "0") != "1":
+        q = kk.non_contiguousify(q)
+        kv = kk.non_contiguousify(kv)
     do = kk.non_contiguousify(do)
     indices = kk.non_contiguousify(indices)
 
@@ -192,6 +230,7 @@ class KVScope:
     indices_in_kvcache: torch.Tensor
     topk_length: Optional[torch.Tensor]
     blocked_k_quantized: Optional[torch.Tensor] = None
+    fp8_kvcache_layout: Optional[quant.FP8KVCacheLayout] = None
 
     def quant_and_dequant_(self):
         """
@@ -200,12 +239,13 @@ class KVScope:
         """
         fp8_kvcache_layout = None
         if self.t.d_qk == 576:
-            fp8_kvcache_layout = quant.FP8KVCacheLayout.V32_FP8Sparse
+            fp8_kvcache_layout = get_fp8_kvcache_layout(self.t.d_qk)
         elif self.t.d_qk == 512:
             assert self.abs_indices is not None
-            fp8_kvcache_layout = quant.FP8KVCacheLayout.MODEL1_FP8Sparse
+            fp8_kvcache_layout = get_fp8_kvcache_layout(self.t.d_qk)
         else:
             assert False
+        self.fp8_kvcache_layout = fp8_kvcache_layout
         self.blocked_k_quantized = quant.quantize_k_cache(self.blocked_k, fp8_kvcache_layout)
         blocked_k_dequantized = quant.dequantize_k_cache(self.blocked_k_quantized, fp8_kvcache_layout)
         self.blocked_k = blocked_k_dequantized
@@ -216,7 +256,19 @@ class KVScope:
         """
         assert self.blocked_k_quantized is not None, "Please call `quant_and_dequant_` first before calling `get_kvcache_for_flash_mla`"
         return self.blocked_k_quantized
-    
+
+    def get_kv_token_size(self) -> int:
+        """
+        Bytes read per retrieved KV token by the decode kernel.
+
+        The FP8 KV cache layouts have different per-token row sizes (V32 656 B,
+        V32_ROPE_FP8 608 B, MODEL1 584 B, MODEL1_ROPE_FP8 528 B,
+        MODEL1_ROPE_E8M0 520 B). For bf16 KV cache keep the historical estimate.
+        """
+        if self.fp8_kvcache_layout is not None:
+            return self.fp8_kvcache_layout.get_bytes_per_token()
+        return 656 if self.t.d_qk == 576 else 576
+
     def apply_perm(self, perm: torch.Tensor) -> "KVScope":
         """
         Apply a batch permutation to this KVScope. Used for batch-invariance test
@@ -229,7 +281,8 @@ class KVScope:
             self.abs_indices[perm],
             self.indices_in_kvcache[perm],
             self.topk_length[perm] if self.topk_length is not None else None,
-            self.blocked_k_quantized
+            self.blocked_k_quantized,
+            self.fp8_kvcache_layout
         )
         return new_kvscope
     
@@ -416,7 +469,10 @@ def count_flop_and_mem_vol_for_decode(p: TestParam, t: TestcaseForDecode) -> Flo
     num_retrieved_tokens = get_num_retrieved_tokens(t.kv_scope) + (get_num_retrieved_tokens(t.extra_kv_scope) if t.extra_kv_scope is not None else 0)
 
     compute_flop = 2 * p.h_q * num_attended_tokens * (p.d_qk + p.d_v)
-    kv_token_size = 656 if p.d_qk == 576 else 576   # Assume FP8 KV Cache
+    # Per-token KV row size depends on the FP8 layout: V32 656 B, V32_ROPE_FP8 608 B,
+    # MODEL1 584 B, MODEL1_ROPE_FP8 528 B, MODEL1_ROPE_E8M0 520 B (bf16 KV cache keeps
+    # the historical estimate).
+    kv_token_size = t.kv_scope.get_kv_token_size()
     mem_vol = sum([
         2 * b * p.s_q * p.h_q * p.d_qk, # Q
         num_retrieved_tokens * kv_token_size,   # K

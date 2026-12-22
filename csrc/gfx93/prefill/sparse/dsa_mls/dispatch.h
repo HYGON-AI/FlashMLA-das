@@ -13,6 +13,7 @@
 #include "legacy/include/static_switch.h"
 #include "launch.h"
 #include "reduce.h"
+#include "resident512.h"
 
 namespace gfx93::fwd::dsa_mls {
 
@@ -20,6 +21,12 @@ namespace gfx93::fwd::dsa_mls {
 // consecutive 64-head groups through seqlen_q * ngroups in the adapter.
 template<typename T, int Headdim, int HeaddimV>
 static inline void run_dsa_mls_h64_dispatch(Flash_fwd_mla_params_dsa& params, hipStream_t stream) {
+    if constexpr (Headdim == 512 && HeaddimV == 512) {
+        if (can_run_resident512(params)) {
+            run_resident512(params, stream);
+            return;
+        }
+    }
     constexpr int kBlockM = 64;
     constexpr int kBlockN = 64;
     constexpr int WARP_M = 16;

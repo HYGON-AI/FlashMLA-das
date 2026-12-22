@@ -5,21 +5,128 @@
 #include "config.h"
 #include "utils.h"
 #include "softmax.h"
+#include "phase1_r13_softmax.cuh"
+#include "phase1_gfx936_softmax.cuh"
 #include "../../helpers.h"
 
 namespace gfx93::fwd {
 #define CUDART_L2E_F            1.442695041F
 
+#if defined(__gfx938__) || defined(__gfx92a__)
+#define FLASH_MLA_USE_GFX938_LAYOUT 1
+#else
+#define FLASH_MLA_USE_GFX938_LAYOUT 0
+#endif
+
+#if defined(__gfx938__)
+#define FLASH_MLA_USE_LIT_MMA_LAYOUT 1
+#else
+#define FLASH_MLA_USE_LIT_MMA_LAYOUT 0
+#endif
+
+#if defined(__gfx938__) || defined(__gfx92a__)
+#define FLASH_MLA_USE_HCU_BF16_CVT 1
+#else
+#define FLASH_MLA_USE_HCU_BF16_CVT 0
+#endif
+
 using namespace hute;
 
+typedef __bf16 phase1_bf16x4_t __attribute__((ext_vector_type(4)));
+
+// pv_gemm for the layout where the V tile of (token row-block k_idx, 32-col block n%4) sits at
+// (n%4) * 4 KB + k_idx * 1 KB, i.e. where K chunk c / row-block j sits. Same mmac sequence as
+// flash::pv_gemm; only the LDS offsets differ.
+template<int k_idx, int n_idx_val>
+__forceinline__ __device__ void pv_gemm_k_layout(const phase1_bf16x4_t& p, int v_lds_read_ptr, v4f* acco_f32)
+{
+    typedef  __bf16  __fp16x8_t __attribute__((ext_vector_type(8)));
+    union Bf16_storage {
+        __fp16x8_t data_128;
+        phase1_bf16x4_t data_64[2];
+        uint16_t data_array[8];
+    };
+    constexpr int offset = (n_idx_val % 4) * 64 * 32 * 2 + k_idx * 16 * 32 * 2;
+    Bf16_storage v_reg;
+    v_reg.data_128 = __builtin_amdgcn_ds_read_m32x16f16_alt((__attribute__((address_space(3))) __fp16*)(v_lds_read_ptr), offset);
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
+    acco_f32[n_idx_val * 2] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(p, v_reg.data_64[0], acco_f32[n_idx_val * 2], true, false);
+    acco_f32[n_idx_val * 2 + 1] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(p, v_reg.data_64[1], acco_f32[n_idx_val * 2 + 1], true, false);
+#else
+    acco_f32[n_idx_val * 2] = __builtin_amdgcn_mmac_f32_16x16x16bf16(p, v_reg.data_64[0], acco_f32[n_idx_val * 2]);
+    acco_f32[n_idx_val * 2 + 1] = __builtin_amdgcn_mmac_f32_16x16x16bf16(p, v_reg.data_64[1], acco_f32[n_idx_val * 2 + 1]);
+#endif
+}
+
+template<bool K_LAYOUT, int k_idx, int n_idx_val>
+__forceinline__ __device__ void phase1_pv_gemm(const phase1_bf16x4_t& p, int v_lds_read_ptr, v4f* acco_f32)
+{
+    if constexpr (K_LAYOUT) {
+        pv_gemm_k_layout<k_idx, n_idx_val>(p, v_lds_read_ptr, acco_f32);
+    } else {
+        flash::pv_gemm<k_idx, n_idx_val>(p, v_lds_read_ptr, acco_f32);
+    }
+}
+
+#include "phase1_r22.cuh"
+
 template<int D_QK, bool HAVE_TOPK_LENGTH, bool IS_TOPK_2048, bool USE_ATTN_SINK, bool CACHE_INDICES_IN_LDS, bool SPLIT_KV, bool DECODE_C_LOAD>
+template<bool kPacked936, bool kSmallSplit936, bool kScalarIndices936>
 __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD>::devfunc(const SparseAttnFwdParams &params) {
+#if defined(__gfx936__)
+    if constexpr (!kPacked936 && D_QK == 512 && HAVE_TOPK_LENGTH && USE_ATTN_SINK &&
+                  CACHE_INDICES_IN_LDS && !IS_TOPK_2048 && !SPLIT_KV && !DECODE_C_LOAD) {
+        // Select before either accumulator lifetime to avoid branch-merge spills.
+        if (params.topk > 128) {
+            KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_ATTN_SINK,
+                CACHE_INDICES_IN_LDS, SPLIT_KV, DECODE_C_LOAD>::template devfunc<true>(params);
+            return;
+        }
+    }
+#endif
+// R28-LB: retain this kernel's original B_TOPK=64 computation and
+// head-owned PV layout. On gfx938 the existing K128/V-prefix reuse and
+// private packed softmax below are active. The public host dispatch,
+// kernel signature, block/grid and launch allocation are unchanged.
+
+#if defined(__gfx938__)
+    // R40: query-uniform semantic specialization inside the same V1
+    // kernel entry. A full2048-row TL has no active TL boundary in any
+    // of its32 block64 iterations. Keep all other template flags intact.
+    // config.h has already completely declared this public static member.
+    // HAVE_TOPK_LENGTH=false instantiations discard this block, so the
+    // only cross-instantiation call is true -> false and cannot recurse.
+    if constexpr (D_QK == 576 && HAVE_TOPK_LENGTH && IS_TOPK_2048 &&
+                  !SPLIT_KV && !DECODE_C_LOAD) {
+        if (params.split_b == 0 && params.topk == 2048) {
+            const int r40_query_tl = __ldg(params.topk_length + static_cast<int>(blockIdx.y));
+            if (r40_query_tl == 2048) {
+                KernelTemplate_B_H_64<D_QK, false, IS_TOPK_2048,
+                    USE_ATTN_SINK, CACHE_INDICES_IN_LDS, SPLIT_KV,
+                    DECODE_C_LOAD>::devfunc(params);
+                return;
+            }
+            // Retain the exact original R27 private devfunc guard for
+            // short/empty TL. This guard has already been checked above.
+            r22_prefill_devfunc<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048,
+                               USE_ATTN_SINK, CACHE_INDICES_IN_LDS>(params);
+            return;
+        }
+    }
+#endif
 
     const int tidx = threadIdx.x;
     static constexpr int kBlockM = B_H;
     static constexpr int kBlockN = B_TOPK;
     static constexpr int kHeadDim = D_QK;
     static constexpr int kHeadDimV = D_V;
+#if defined(__gfx936__)
+    static constexpr bool kGfx936PrefillFastPath =
+        D_QK == 512 && HAVE_TOPK_LENGTH && USE_ATTN_SINK &&
+        CACHE_INDICES_IN_LDS && !IS_TOPK_2048 && (!SPLIT_KV || kSmallSplit936) && !DECODE_C_LOAD;
+#else
+    static constexpr bool kGfx936PrefillFastPath = false;
+#endif
     const int warp_idx = __builtin_amdgcn_readfirstlane(tidx / 64);
     const int s_q_idx = blockIdx.y;
     const int bidh = blockIdx.x;
@@ -34,8 +141,16 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
     Element* q_lds = (Element*)&(smem);   
     Element* k_lds = q_lds;
     Element* v_lds = q_lds;     
-    int* sIndices = (int *)(q_lds + 8192); 
-  
+    int* sIndices = (int *)(q_lds + 8192);
+#if defined(__gfx938__)
+    // d576 prefill only (d512 phase1 is shared with direct decode). V tiles use the K tile layout
+    // (same swizzle, slot = 32-col block, 1 KB per 16-token row-block), so V cols 0..127 are
+    // read straight from K chunks 0..3, which are still resident in slots 0..3 after QK.
+    static constexpr bool kReuseKAsV0 = D_QK == 576 && !SPLIT_KV && !DECODE_C_LOAD;
+#else
+    static constexpr bool kReuseKAsV0 = false;
+#endif
+
     const index_t row_offset_q = ((SPLIT_KV || direct_decode) ? batch_idx * static_cast<index_t>(params.split_stride_q_b) : 0) +
                                  s_q_idx * static_cast<index_t>(params.stride_q_s_q) +
                                  bidh * kBlockM * params.stride_q_h_q;
@@ -78,7 +193,8 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
                                 (IS_TOPK_2048 ? 2048 / B_TOPK : ku::ceil_div(static_topk, (int)B_TOPK));
     // TiledMMA tiled_mma = TiledMma{}; 
     // auto thr_mma = tiled_mma.get_thread_slice(tidx);
-    flash::Softmax<1> softmax;
+    std::conditional_t<kPacked936, flash::gfx936::PackedSoftmax,
+        flash::r13::PrefillSoftmax<D_QK == 576 && !SPLIT_KV && !DECODE_C_LOAD>> softmax;
 //  #if 1
 //  #if defined(__gfx938__)
 //  #else
@@ -96,7 +212,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         // int col = lane_idx / 16;
         // int row_offset = row * 4 + warp_idx + block_idx * kBlockN;
 
-    #if defined(__gfx938__)
+    #if FLASH_MLA_USE_LIT_MMA_LAYOUT
         // int row = lane_idx / 4;
         // int col = lane_idx % 4;
         // col = (col + (4 - (row / 2) % 4)) % 4;   
@@ -110,11 +226,15 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         int col_offset = col_ * 8;
     #endif
         // int row_offset = row + warp_idx * 16 + block_idx * kBlockN;
-        
+        const int offs = row_offset;
         if constexpr (IS_TOPK_2048 || CACHE_INDICES_IN_LDS) {
             row_offset = sIndices[row_offset % 1024];
         } else {
             row_offset = gIndices[row_offset];
+        }
+        if constexpr ((kReuseKAsV0 || (kPacked936 && kGfx936PrefillFastPath)) && HAVE_TOPK_LENGTH) {
+            // K chunks 0..3 double as V, so slots past topk_length must load zeros like V does.
+            row_offset = offs < topk_length ? row_offset : params.s_kv;
         }
         return {row_offset, col_offset};
     };
@@ -169,18 +289,38 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
             const int first_index = warp_idx * 256 + lane_idx * 4;
             if (first_index < num_indices) {
                 __builtin_amdgcn_sched_barrier(0);
+#if defined(__gfx928__)
+                const int dst_base = (ldsAddrPerWave - reinterpret_cast<size_t>(sIndices)) / (int)sizeof(int) + lane_idx * 4;
+                for (int i = 0; i < 4; ++i) {
+                    const int src_idx = first_index + i;
+                    sIndices[dst_base + i] = src_idx < num_indices ? gIndices[n * 1024 + src_idx] : 0;
+                }
+                asm volatile("s_waitcnt vmcnt(0) \n\t s_waitcnt lgkmcnt(0) \n\t");
+#else
+                if constexpr (kScalarIndices936) {
+                    const int dst_base = (ldsAddrPerWave - reinterpret_cast<size_t>(sIndices)) / (int)sizeof(int) + lane_idx * 4;
+                    for (int i = 0; i < 4; ++i) {
+                        const int src_idx = first_index + i;
+                        sIndices[dst_base + i] = src_idx < num_indices ? gIndices[n * 1024 + src_idx] : 0;
+                    }
+                } else {
                 asm volatile(
                     "s_mov_b32 m0, %1 \n\t"
                     "s_nop 0 \n\t"
                     "buffer_load_dwordx4 %0, %2, %3  offen  offset:0, lds \n" ::"v"(offset_v),
                     "s"(ldsAddrPerWave), "s"(global_addr_indices), "s"(offset_s)
                 :);
+                }
+#endif
                 __builtin_amdgcn_sched_barrier(0);
             }
         }
     };
     if constexpr (IS_TOPK_2048 || CACHE_INDICES_IN_LDS) {
         buffer_load_lds_indices(0, IS_TOPK_2048 ? 1024 : static_topk);
+        if constexpr (kScalarIndices936) {
+            asm volatile("s_waitcnt vmcnt(0)\n\ts_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+        }
         __builtin_amdgcn_sched_barrier(0);
         asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");
         __builtin_amdgcn_sched_barrier(0);
@@ -238,12 +378,26 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
             *reinterpret_cast<uint4_t*>(k_lds + dst_elem) =
                 valid_row ? *reinterpret_cast<const uint4_t*>(reinterpret_cast<Element*>(params.kv) + src_elem) : zero4;
         } else {
+#if defined(__gfx928__)
+            using uint4_t = unsigned int __attribute__((ext_vector_type(4)));
+            const uint4_t zero4 = {0u, 0u, 0u, 0u};
+            const bool valid_row = row_offset >= 0 && row_offset < params.s_kv;
+            const uint64_t src_elem = static_cast<uint64_t>(row_offset) * static_cast<uint64_t>(params.stride_kv_s_kv) +
+                                      static_cast<uint64_t>(col_offset + k_idx * 32);
+            const uint64_t dst_elem = (static_cast<uint64_t>(ldsAddrPerWave) -
+                                       static_cast<uint64_t>(reinterpret_cast<size_t>(k_lds))) / sizeof(Element) +
+                                      static_cast<uint64_t>(lane_idx) * 16 / sizeof(Element);
+            *reinterpret_cast<uint4_t*>(k_lds + dst_elem) =
+                valid_row ? *reinterpret_cast<const uint4_t*>(reinterpret_cast<Element*>(params.kv) + src_elem) : zero4;
+            asm volatile("s_waitcnt vmcnt(0) \n\t s_waitcnt lgkmcnt(0) \n\t");
+#else
             asm volatile(
                 "s_mov_b32 m0, %1 \n\t"
                 "s_nop 0 \n\t"
                 "buffer_load_dwordx4 %0, %2, %3 , idxen offen  offset:0, lds \n" ::"v"(index_offset),
                 "s"(ldsAddrPerWave), "s"(global_addr_k), "s"(offset_s)
             :);
+#endif
         }
         __builtin_amdgcn_sched_barrier(0);
 
@@ -271,7 +425,9 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         // int v_idx = row_offset;
         int offset_v = col_offset * 2;
 
-        int ldsAddrPerWave = reinterpret_cast<size_t>(v_lds) + warp_idx * 16 * 32 * 2 + (k_idx) * 128 * 16 * 2;
+        int ldsAddrPerWave = kReuseKAsV0 ?
+            reinterpret_cast<size_t>(v_lds) + warp_idx * 64 * 32 * 2 + k_idx * 16 * 32 * 2 :
+            reinterpret_cast<size_t>(v_lds) + warp_idx * 16 * 32 * 2 + (k_idx) * 128 * 16 * 2;
         ldsAddrPerWave = __builtin_amdgcn_readfirstlane(ldsAddrPerWave);
         typedef uint32_t uint32x2_t __attribute__((ext_vector_type(2)));
         uint32x2_t index_offset = {0};
@@ -292,19 +448,36 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
             *reinterpret_cast<uint4_t*>(v_lds + dst_elem) =
                 valid_row ? *reinterpret_cast<const uint4_t*>(reinterpret_cast<Element*>(params.kv) + src_elem) : zero4;
         } else {
+#if defined(__gfx928__)
+            using uint4_t = unsigned int __attribute__((ext_vector_type(4)));
+            const uint4_t zero4 = {0u, 0u, 0u, 0u};
+            const bool valid_row = row_offset >= 0 && row_offset < params.s_kv;
+            const uint64_t src_elem = static_cast<uint64_t>(row_offset) * static_cast<uint64_t>(params.stride_kv_s_kv) +
+                                      static_cast<uint64_t>(col_offset + n_idx * 128);
+            const uint64_t dst_elem = (static_cast<uint64_t>(ldsAddrPerWave) -
+                                       static_cast<uint64_t>(reinterpret_cast<size_t>(v_lds))) / sizeof(Element) +
+                                      static_cast<uint64_t>(lane_idx) * 16 / sizeof(Element);
+            *reinterpret_cast<uint4_t*>(v_lds + dst_elem) =
+                valid_row ? *reinterpret_cast<const uint4_t*>(reinterpret_cast<Element*>(params.kv) + src_elem) : zero4;
+            asm volatile("s_waitcnt vmcnt(0) \n\t s_waitcnt lgkmcnt(0) \n\t");
+#else
             asm volatile(
                 "s_mov_b32 m0, %1 \n\t"
                 "s_nop 0 \n\t"
                 "buffer_load_dwordx4 %0, %2, %3 , idxen offen  offset:0, lds \n" ::"v"(index_offset),
                 "s"(ldsAddrPerWave), "s"(global_addr_k), "s"(offset_s)
             :);
+#endif
         }
         __builtin_amdgcn_sched_barrier(0);
 
   
     };    
 
-    const int v_lds_read_ptr = reinterpret_cast<size_t>(v_lds + lane_idx * 8);
+    // K layout: 16 B group g of row r is stored at group (r / 2 ^ g) % 4, i.e. lane ^ ((lane >> 3) & 3).
+    const int v_lds_read_ptr = kReuseKAsV0 ?
+        reinterpret_cast<size_t>(v_lds + (lane_idx ^ ((lane_idx >> 3) & 3)) * 8) :
+        reinterpret_cast<size_t>(v_lds + lane_idx * 8);
 
     auto k_lds_read_offset = [&] () -> int {
         // #if defined(__gfx938__)
@@ -335,7 +508,8 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         int row_offset = row + warp_idx * 16;
         int col_offset = col * 8;
         int offset_v = col_offset * 2 + i * 32 * 2;
-        q_reg[i].data_128 = __builtin_amdgcn_buffer_load_dwordx4(global_addr_q, row_offset, offset_v, false, false);
+        // Q is read once per query; keep reusable KV data in the cache.
+        q_reg[i].data_128 = __builtin_amdgcn_buffer_load_dwordx4(global_addr_q, row_offset, offset_v, false, kGfx936PrefillFastPath);
     }
 
     __syncthreads();
@@ -348,7 +522,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         acco_f32[i].z = 0.0f;
         acco_f32[i].w = 0.0f;
     }
-    int col_offset_v = (lane_idx % 4) * 8 + warp_idx * 32;
+    int col_offset_v = (kReuseKAsV0 ? col_ * 8 : (lane_idx % 4) * 8) + warp_idx * 32;
     struct IsFirstBlock {};
     struct IsOtherBlock {};
 
@@ -362,6 +536,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         #endif
         return uint16_t(x32 >> 16);
     };
+    bool check_full_tiles = true;
     auto process_one_block = [&] (int block_idx, auto is_block_t) {
         static constexpr bool IS_FIRST_BLOCK = std::is_same_v<decltype(is_block_t), IsFirstBlock>;
         static constexpr bool IS_OTHER_BLOCK = std::is_same_v<decltype(is_block_t), IsOtherBlock>;
@@ -456,12 +631,27 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
             return is_cur_token_valid;
         };
 
-        for (int i = 0; i < 16; ++i) {
-            #if defined(__gfx938__)
-            if (!is_valid_token(i)) accs_f32[i/4][i%4] = -INFINITY;
-            #else
-            if (!is_valid_token(i)) accs_f32[i%4][i/4] = -INFINITY;
-            #endif
+        bool mask_scores = true;
+#if defined(__gfx936__)
+        if constexpr (kGfx936PrefillFastPath) {
+            // A wave checks one full index tile; retain per-score masking for partial or invalid tiles.
+            if (check_full_tiles) {
+                const int slot = block_idx * B_TOPK + lane_idx;
+                const int token = slot < topk_length ? sIndices[slot % 1024] : -1;
+                const uint64_t valid = static_cast<uint64_t>(__ballot(token >= 0 && token < params.s_kv));
+                mask_scores = valid != ~uint64_t(0);
+                check_full_tiles = !mask_scores;
+            }
+        }
+#endif
+        if (mask_scores) {
+            for (int i = 0; i < 16; ++i) {
+                #if FLASH_MLA_USE_LIT_MMA_LAYOUT
+                if (!is_valid_token(i)) accs_f32[i/4][i%4] = -INFINITY;
+                #else
+                if (!is_valid_token(i)) accs_f32[i%4][i/4] = -INFINITY;
+                #endif
+            }
         }
         // Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{}); 
         // Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
@@ -469,7 +659,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         Tensor scores = make_tensor<float>(Shape<_1, _16>{});
 
         for (int i = 0; i < 16; i++) {
-            #if defined(__gfx938__)
+            #if FLASH_MLA_USE_LIT_MMA_LAYOUT
             scores(0, i) = accs_f32[i/4][i%4];
             #else
             scores(0, i) = accs_f32[i%4][i/4];
@@ -481,7 +671,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         Bf16_storage_x4 p[4];
         for (int i = 0; i < 4; i++)
         {
-            #if defined(__gfx938__)
+            #if FLASH_MLA_USE_HCU_BF16_CVT
             p[i].data_32[0] =  __builtin_hcu_cvt_pk_bf16_f32(0, scores(0, i * 4), 0, scores(0, i * 4 + 1), 0);
             p[i].data_32[1] =  __builtin_hcu_cvt_pk_bf16_f32(0, scores(0, i * 4 + 2), 0, scores(0, i * 4 + 3), 0);
             #else
@@ -501,6 +691,29 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         #if 1
         {
             constexpr int k_val = (0);   
+            if constexpr (kPacked936) {
+                // Retain K columns 0..127 and transpose them to the existing V layout.
+                using ReuseVector = unsigned int __attribute__((ext_vector_type(4)));
+                ReuseVector cached[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int token = lane_idx / 4 + i * 16;
+                    const int column = lane_idx % 4;
+                    const int address = warp_idx * 4096 + (token % 4) * 1024 +
+                        (token / 4) * 64 + ((column ^ (token / 8)) & 3) * 16;
+                    cached[i] = *reinterpret_cast<const ReuseVector*>(reinterpret_cast<const char*>(k_lds) + address);
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int address = warp_idx * 1024 + i * 4096 + lane_idx * 16;
+                    *reinterpret_cast<ReuseVector*>(reinterpret_cast<char*>(v_lds) + address) = cached[i];
+                }
+                asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+            } else {
+            if constexpr (!kReuseKAsV0) {
+            // With kReuseKAsV0 the slab-0 tiles are K chunks 0..3, complete since qk(1)'s vmcnt(0)
+            // and visible since qk(0)'s barrier; the vmcnt(2) waits below then count only slab-1 loads.
             buffer_load_lds_v(row_offset_v[k_val], col_offset_v, k_val, 0); 
             buffer_load_lds_v(row_offset_v[k_val + 1], col_offset_v, k_val + 1, 0); 
             buffer_load_lds_v(row_offset_v[k_val + 2], col_offset_v, k_val + 2, 0); 
@@ -508,37 +721,39 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
                             __builtin_amdgcn_sched_barrier(0); 
             asm volatile("s_waitcnt vmcnt(3) \n\t s_barrier\n\t");  
                 __builtin_amdgcn_sched_barrier(0); 
-            flash::pv_gemm<k_val, 0>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val, 1>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val, 2>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val, 3>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  
+            }
+            }
+            phase1_pv_gemm<kReuseKAsV0, k_val, 0>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val, 1>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val, 2>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val, 3>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);
                             __builtin_amdgcn_sched_barrier(0); 
             asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  
                 __builtin_amdgcn_sched_barrier(0); 
             buffer_load_lds_v(row_offset_v[k_val], col_offset_v, k_val, 1); 
 
-            flash::pv_gemm<k_val + 1, 0>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val + 1, 1>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val + 1, 2>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val + 1, 3>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  
+            phase1_pv_gemm<kReuseKAsV0, k_val + 1, 0>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val + 1, 1>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val + 1, 2>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val + 1, 3>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);
                 __builtin_amdgcn_sched_barrier(0); 
             asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  
                 __builtin_amdgcn_sched_barrier(0); 
             buffer_load_lds_v(row_offset_v[k_val + 1], col_offset_v, k_val + 1, 1); 
 
-            flash::pv_gemm<k_val + 2, 0>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val + 2, 1>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val + 2, 2>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val + 2, 3>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  
+            phase1_pv_gemm<kReuseKAsV0, k_val + 2, 0>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val + 2, 1>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val + 2, 2>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val + 2, 3>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);
                 __builtin_amdgcn_sched_barrier(0); 
             asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  
                 __builtin_amdgcn_sched_barrier(0); 
             buffer_load_lds_v(row_offset_v[k_val + 2], col_offset_v, k_val + 2, 1); 
 
-            flash::pv_gemm<k_val + 3, 0>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val + 3, 1>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val + 3, 2>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<k_val + 3, 3>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  
+            phase1_pv_gemm<kReuseKAsV0, k_val + 3, 0>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val + 3, 1>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val + 3, 2>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, k_val + 3, 3>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);
                 __builtin_amdgcn_sched_barrier(0); 
             asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  
                 __builtin_amdgcn_sched_barrier(0); 
@@ -549,34 +764,34 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         {                                   \
             constexpr int k_val = (0);   \
             constexpr int n_val = (n);   \
-            flash::pv_gemm<k_val, n_val * 4>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, n_val * 4 + 1>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, n_val * 4 + 2>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, n_val * 4 + 3>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, n_val * 4>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, n_val * 4 + 1>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, n_val * 4 + 2>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, n_val * 4 + 3>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
                 __builtin_amdgcn_sched_barrier(0); \
             asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
                 __builtin_amdgcn_sched_barrier(0); \
             buffer_load_lds_v(row_offset_v[k_val], col_offset_v, k_val, n_val + 1); \
-            flash::pv_gemm<k_val + 1, n_val * 4>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 1, n_val * 4 + 1>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 1, n_val * 4 + 2>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 1, n_val * 4 + 3>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 1, n_val * 4>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 1, n_val * 4 + 1>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 1, n_val * 4 + 2>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 1, n_val * 4 + 3>(p[k_val + 1].data_64, v_lds_read_ptr, acco_f32);  \
                 __builtin_amdgcn_sched_barrier(0); \
             asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
                 __builtin_amdgcn_sched_barrier(0); \
                 buffer_load_lds_v(row_offset_v[k_val + 1], col_offset_v, k_val + 1, n_val + 1); \
-            flash::pv_gemm<k_val + 2, n_val * 4>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 2, n_val * 4 + 1>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 2, n_val * 4 + 2>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 2, n_val * 4 + 3>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 2, n_val * 4>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 2, n_val * 4 + 1>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 2, n_val * 4 + 2>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 2, n_val * 4 + 3>(p[k_val + 2].data_64, v_lds_read_ptr, acco_f32);  \
                 __builtin_amdgcn_sched_barrier(0); \
             asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
                 __builtin_amdgcn_sched_barrier(0); \
                             buffer_load_lds_v(row_offset_v[k_val + 2], col_offset_v, k_val + 2, n_val + 1); \
-            flash::pv_gemm<k_val + 3, n_val * 4>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 3, n_val * 4 + 1>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 3, n_val * 4 + 2>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val + 3, n_val * 4 + 3>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 3, n_val * 4>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 3, n_val * 4 + 1>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 3, n_val * 4 + 2>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val + 3, n_val * 4 + 3>(p[k_val + 3].data_64, v_lds_read_ptr, acco_f32);  \
                 __builtin_amdgcn_sched_barrier(0); \
             asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
                 __builtin_amdgcn_sched_barrier(0); \
@@ -586,34 +801,34 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         LOAD_V_AND_PV_GEMM(2);
         {
             constexpr int n_val = (3);  
-            flash::pv_gemm<0, 12>(p[0].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<0, 13>(p[0].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<0, 14>(p[0].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<0, 15>(p[0].data_64, v_lds_read_ptr, acco_f32);  
+            phase1_pv_gemm<kReuseKAsV0, 0, 12>(p[0].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 0, 13>(p[0].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 0, 14>(p[0].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 0, 15>(p[0].data_64, v_lds_read_ptr, acco_f32);
                 __builtin_amdgcn_sched_barrier(0); 
             asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  
                 __builtin_amdgcn_sched_barrier(0); 
     
-            flash::pv_gemm<1, 12>(p[1].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<1, 13>(p[1].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<1, 14>(p[1].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<1, 15>(p[1].data_64, v_lds_read_ptr, acco_f32);  
+            phase1_pv_gemm<kReuseKAsV0, 1, 12>(p[1].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 1, 13>(p[1].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 1, 14>(p[1].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 1, 15>(p[1].data_64, v_lds_read_ptr, acco_f32);
                 __builtin_amdgcn_sched_barrier(0); 
             asm volatile("s_waitcnt vmcnt(1) \n\t s_barrier\n\t");  
                 __builtin_amdgcn_sched_barrier(0); 
 
-            flash::pv_gemm<2, 12>(p[2].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<2, 13>(p[2].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<2, 14>(p[2].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<2, 15>(p[2].data_64, v_lds_read_ptr, acco_f32);  
+            phase1_pv_gemm<kReuseKAsV0, 2, 12>(p[2].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 2, 13>(p[2].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 2, 14>(p[2].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 2, 15>(p[2].data_64, v_lds_read_ptr, acco_f32);
                 __builtin_amdgcn_sched_barrier(0); 
             asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");  
                 __builtin_amdgcn_sched_barrier(0); 
 
-            flash::pv_gemm<3, 12>(p[3].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<3, 13>(p[3].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<3, 14>(p[3].data_64, v_lds_read_ptr, acco_f32);  
-            flash::pv_gemm<3, 15>(p[3].data_64, v_lds_read_ptr, acco_f32);   
+            phase1_pv_gemm<kReuseKAsV0, 3, 12>(p[3].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 3, 13>(p[3].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 3, 14>(p[3].data_64, v_lds_read_ptr, acco_f32);
+            phase1_pv_gemm<kReuseKAsV0, 3, 15>(p[3].data_64, v_lds_read_ptr, acco_f32);
                 __builtin_amdgcn_sched_barrier(0); 
             asm volatile("s_barrier\n\t");  
                 __builtin_amdgcn_sched_barrier(0); 
@@ -631,31 +846,31 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
                 __builtin_amdgcn_sched_barrier(0); \
             asm volatile("s_waitcnt vmcnt(3) \n\t s_barrier\n\t");  \
                 __builtin_amdgcn_sched_barrier(0); \
-            flash::pv_gemm<k_val, 0>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 1>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 2>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 3>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 0>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 1>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 2>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 3>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
                 __builtin_amdgcn_sched_barrier(0); \
             asm volatile("s_waitcnt vmcnt(2) \n\t s_barrier\n\t");  \
                 __builtin_amdgcn_sched_barrier(0); \
-            flash::pv_gemm<k_val, 4>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 5>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 6>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 7>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 4>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 5>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 6>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 7>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
                 __builtin_amdgcn_sched_barrier(0); \
             asm volatile("s_waitcnt vmcnt(1) \n\t s_barrier\n\t");  \
                 __builtin_amdgcn_sched_barrier(0); \
-            flash::pv_gemm<k_val, 8>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 9>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 10>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 11>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 8>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 9>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 10>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 11>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
                 __builtin_amdgcn_sched_barrier(0); \
             asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");  \
                 __builtin_amdgcn_sched_barrier(0); \
-            flash::pv_gemm<k_val, 12>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 13>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 14>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
-            flash::pv_gemm<k_val, 15>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 12>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 13>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 14>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
+            phase1_pv_gemm<kReuseKAsV0, k_val, 15>(p[k_val + 0].data_64, v_lds_read_ptr, acco_f32);  \
                 __builtin_amdgcn_sched_barrier(0); \
             asm volatile("s_barrier \n\t"); \
                 __builtin_amdgcn_sched_barrier(0); \
@@ -724,7 +939,8 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
     float* gOAccum = SPLIT_KV ? params.split_o_accum + split_batch_idx * params.split_stride_o_accum_split +
                                     s_q_idx * params.split_stride_o_accum_s_q + bidh * kBlockM * params.split_stride_o_accum_h_q : nullptr;
     // const index_t row_offset_lse = m_block * params.h_q;
-    float* gMax_logits = reinterpret_cast<float *>(params.max_logits) + row_offset_lse;
+    float* gMax_logits = reinterpret_cast<float *>(params.max_logits) + row_offset_lse +
+        (kSmallSplit936 ? static_cast<index_t>(split_idx) * params.s_q * params.h_q : 0);
 
     float attn_sink_o_scale = 1.0f;
     if constexpr (USE_ATTN_SINK && !SPLIT_KV) {
@@ -757,8 +973,54 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
             row = mi * kBlockM + lane_idx % 16 + warp_idx * 16;
             // if (row < params.h_q) 
             {
+#if defined(__gfx936__)
+                if constexpr (kGfx936PrefillFastPath && !SPLIT_KV) {
+                    // Each wave stages its own 16 head rows after the final PV barrier.
+                    // The XOR keeps each eight-element vector contiguous and aligned.
+                    auto* stage = reinterpret_cast<uint32_t*>(q_lds);
+                    #pragma unroll
+                    for (int ni = 0; ni < 16; ++ni) {
+                        #pragma unroll
+                        for (int ei = 0; ei < 4; ++ei) {
+                            const uint32_t lo = float2bf16(maybe_apply_attn_sink(acco_f32[ni * 2][ei]));
+                            const uint32_t hi = float2bf16(maybe_apply_attn_sink(acco_f32[ni * 2 + 1][ei]));
+                            const int pair = (lane_idx / 16) + ei * 4;
+                            stage[row * 16 + (pair ^ ((row & 3) * 4))] = lo | (hi << 16);
+                        }
+                        asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
+                        const int local_col = (lane_idx / 16) * 8;
+                        const int pair = (local_col / 2) ^ ((row & 3) * 4);
+                        const __fp16x8_t value = *reinterpret_cast<const __fp16x8_t*>(stage + row * 16 + pair);
+                        __builtin_nontemporal_store(value, reinterpret_cast<__fp16x8_t*>(&gO(row, ni * 32 + local_col)));
+                        asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
+                    }
+                } else
+#endif
                 for (int ni = 0; ni < 16; ++ni) {
                     if constexpr (SPLIT_KV) {
+                        if constexpr (kSmallSplit936) {
+                            // Transpose each wave's rows into aligned FP32 workspace writes.
+                            auto* stage = reinterpret_cast<float*>(q_lds);
+                            #pragma unroll
+                            for (int ei = 0; ei < 4; ++ei) {
+                                const int pair = lane_idx / 16 + ei * 4;
+                                const int address = row * 32 + (pair ^ ((row & 7) * 2)) * 2;
+                                stage[address] = topk_length == 0 ? 0.0f : acco_f32[ni * 2][ei];
+                                stage[address + 1] = topk_length == 0 ? 0.0f : acco_f32[ni * 2 + 1][ei];
+                            }
+                            asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
+                            using Store = float __attribute__((ext_vector_type(4)));
+                            #pragma unroll
+                            for (int j = 0; j < 8; j += 4) {
+                                const int column = (lane_idx / 16) * 8 + j;
+                                const int address = row * 32 + ((column / 2) ^ ((row & 7) * 2)) * 2;
+                                const Store value = *reinterpret_cast<const Store*>(stage + address);
+                                Store* destination = reinterpret_cast<Store*>(gOAccum +
+                                    row * params.split_stride_o_accum_h_q + ni * 32 + column);
+                                *destination = value;
+                            }
+                            asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
+                        } else {
                         col = (lane_idx / 16) * 2 + ni * 32;
                         for (int ei = 0; ei < 4; ei++)
                         {
@@ -766,8 +1028,9 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
                             gOAccum[row * params.split_stride_o_accum_h_q + col + 1] = topk_length == 0 ? 0.0f : acco_f32[ni * 2 + 1][ei];
                             col += 8;
                         }
+                        }
                     } else {
-                    #if defined(__gfx938__)
+                    #if FLASH_MLA_USE_LIT_MMA_LAYOUT
                     Bf16_storage res;
                     col = (lane_idx / 16) * 8 + ni * 32 ;
                     res.data_32[0] =  __builtin_hcu_cvt_pk_bf16_f32(0, maybe_apply_attn_sink(acco_f32[ni * 2][0]), 0, maybe_apply_attn_sink(acco_f32[ni * 2 + 1][0]), 0);
@@ -802,7 +1065,14 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
                 if (lane_idx / 16 == 0)
                 {
                     if constexpr (SPLIT_KV) {
-                        gLSEAccum[row] = topk_length == 0 ? -INFINITY : lse(mi);
+                        if constexpr (kSmallSplit936) {
+                            // Keep the normalizer separate from the maximum: a large
+                            // scaled maximum can round away log(sum) in an FP32 LSE.
+                            gLSEAccum[row] = topk_length == 0 ? 0.0f : softmax.row_sum(mi);
+                            gMax_logits[row] = topk_length == 0 ? -INFINITY : softmax.row_max(mi);
+                        } else {
+                            gLSEAccum[row] = topk_length == 0 ? -INFINITY : lse(mi);
+                        }
                     } else {
                         gLSE[row] = lse(mi);
                         if constexpr (HAVE_TOPK_LENGTH)
@@ -817,7 +1087,7 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
                 }
             }
         }
-    }        
+    }
 }
 
 
@@ -1412,7 +1682,7 @@ __device__ void KernelTemplate<D_QK, HAVE_TOPK_LENGTH>::devfunc(const SparseAttn
 template<typename Kernel>
 __global__ void __launch_bounds__(Kernel::NUM_THREADS, 1)
 sparse_attn_fwd_kernel(const SparseAttnFwdParams params) {
-#if defined(__gfx936__) || defined(__gfx938__)
+#if defined(__gfx936__) || FLASH_MLA_USE_GFX938_LAYOUT || defined(__gfx928__)
     Kernel::devfunc(params);
 #endif
 }
