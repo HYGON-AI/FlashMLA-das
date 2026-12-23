@@ -33,6 +33,7 @@ import os
 import statistics
 import sys
 import traceback
+from functools import partial
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -447,17 +448,17 @@ def check_perf(s_q=None, s_kv=None, h_q=None):
 
     _set_qk_env(False)
     _set_resident(None)
-    t_res = _time_ms(lambda: _call(p, t, idx), PERF_ITERS)
+    t_res = _time_ms(partial(_call, p, t, idx), PERF_ITERS)
     _set_qk_env(False)
     _set_resident(False)
-    t_fast = _time_ms(lambda: _call(p, t, idx), PERF_ITERS)
+    t_fast = _time_ms(partial(_call, p, t, idx), PERF_ITERS)
     _set_qk_env(True)
     _set_resident(False)
-    t_qk = _time_ms(lambda: _call(p, t, idx), PERF_ITERS)
+    t_qk = _time_ms(partial(_call, p, t, idx), PERF_ITERS)
     guard_idx = idx.clone()
     guard_idx[:, 0, 0] = -1
     guard_idx[:, 0, 1024] = -1
-    t_guard = _time_ms(lambda: _call(p, t, guard_idx), PERF_ITERS)
+    t_guard = _time_ms(partial(_call, p, t, guard_idx), PERF_ITERS)
 
     spd_fast = t_fast / t_qk
     spd_res = t_res / t_qk

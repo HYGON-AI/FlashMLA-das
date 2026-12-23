@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-rm -rf build dist *.egg-info flash_mla.egg-info
+rm -rf -- build dist ./*.egg-info
 
 FLASH_MLA_OPT="${FLASH_MLA_OPT:-0}" python3 setup.py bdist_wheel
 
