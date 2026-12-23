@@ -10,6 +10,18 @@
 #include <hute/tensor.hpp>
 #include "defines.h"
 #include "params.h"
+
+#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
+#define FLASH_MLA_GFX_LDS_DIRECT_COPY 1
+#else
+#define FLASH_MLA_GFX_LDS_DIRECT_COPY 0
+#endif
+#if defined(__gfx938__) || defined(__gfx92a__)
+#define FLASH_MLA_HCU_LDS_DIRECT_COPY 1
+#else
+#define FLASH_MLA_HCU_LDS_DIRECT_COPY 0
+#endif
+
 #define CHECK_CUDA(call)                                                                                  \
     do {                                                                                                  \
         cudaError_t status_ = call;                                                                       \
@@ -315,7 +327,7 @@ __forceinline__ __device__ auto convert_type(Tensor<Engine, Layout> const &tenso
     constexpr int numel = decltype(size(tensor))::value;
     Tensor tensor_To_type = make_tensor<To_type>(layout(tensor));
     hytlass::Array<To_type, numel> *result_ptr = reinterpret_cast<hytlass::Array<To_type, numel> *>(tensor_To_type.data());
-    #if defined(__gfx938__)
+    #if FLASH_MLA_HCU_LDS_DIRECT_COPY
         {
             if constexpr (std::is_same_v<To_type, hytlass::bfloat16_t>) {
                 hytlass::NumericArrayConverter<To_type, From_type, numel, hytlass::FloatRoundStyle::round_to_nearest> convert_op;
@@ -436,7 +448,7 @@ lds_direct_copy(
      int k_idx_, const int row_stride, 
      const int max_MN=0)
 {
-    #if defined(__gfx936__) || defined(__gfx938__)
+    #if FLASH_MLA_GFX_LDS_DIRECT_COPY
     {
         if constexpr (Is_load_Q) {
             // // 32x64
@@ -615,13 +627,28 @@ lds_direct_copy_for_prefill_sparse_mla(
     index_offset[0] = row_offset == -1 ? max_MN : row_offset;
     index_offset[1] = offset_v;
     __builtin_amdgcn_sched_barrier(0);
+#if defined(__gfx928__)
+    using uint4_t = unsigned int __attribute__((ext_vector_type(4)));
+    const uint4_t zero4 = {0u, 0u, 0u, 0u};
+    const bool valid = row_offset >= 0 && row_offset < max_MN;
+    const uint64_t src_elem = static_cast<uint64_t>(row_offset) * static_cast<uint64_t>(row_stride) +
+                              static_cast<uint64_t>(col_offset);
+    const uint64_t dst_elem = (static_cast<uint64_t>(ldsAddrPerWave) -
+                               reinterpret_cast<uint64_t>(dst.data().get())) / element_size +
+                              static_cast<uint64_t>(lane) * 8;
+    *reinterpret_cast<uint4_t*>(dst.data().get() + dst_elem) =
+        valid ? *reinterpret_cast<const uint4_t*>(src.data().get() + src_elem) : zero4;
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt vmcnt(0) \n\t s_waitcnt lgkmcnt(0) \n\t");
+#else
     asm volatile(
         "s_mov_b32 m0, %1 \n\t"
         "s_nop 0 \n\t"
         "buffer_load_dwordx4 %0, %2, %3 , idxen offen  offset:0, lds \n" ::"v"(index_offset),
         "s"(ldsAddrPerWave), "s"(global_addr), "s"(offset_s)
-    :);    
+    :);
     __builtin_amdgcn_sched_barrier(0);
+#endif
 
 }
 template<
@@ -925,7 +952,7 @@ lds_direct_copy_qkvfp8(
         int ldsAddrPerWave = reinterpret_cast<size_t>(dst.data().get()) + warp_id * bytes_per_warp + (k_idx) * mma_k * element_size;
   
         __builtin_amdgcn_sched_barrier(0);
-        #if defined(__gfx938__)
+        #if FLASH_MLA_HCU_LDS_DIRECT_COPY
         asm volatile(
             "s_mov_b32 m0, %1 \n\t"
             "s_nop 0 \n\t"
@@ -1086,7 +1113,7 @@ lds_direct_copy_fp8(
         //     printf("offset_v = %d %d \n", offset_v, warp_id * bytes_per_warp + k_idx * mma_k * element_size);
         // }
         __builtin_amdgcn_sched_barrier(0);
-        #if defined(__gfx936__) ||  defined(__gfx938__)
+        #if FLASH_MLA_GFX_LDS_DIRECT_COPY
         asm volatile(
             "s_mov_b32 m0, %1 \n\t"
             "s_nop 0 \n\t"
@@ -1598,7 +1625,7 @@ __forceinline__ __device__ void qk_gemm(const __fp16x8_t& q_data, Element* k_lds
     k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset);
     // q_reg.data_128 =  __builtin_hcu_ds_read_matrix_trans_format_bf16((__attribute__((address_space(3))) short*)(q_lds_read_ptr), k_offset, 2, 1, 0);
     // k_reg.data_128 = __builtin_hcu_ds_read_matrix_trans_format_bf16((__attribute__((address_space(3))) short*)(k_lds_read_ptr), 0 * n_offset + k_offset, 2, 1, 0);
-#if defined(__gfx938__)
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
     accs_f32[0] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(q_reg.data_64[0], k_reg.data_64[0], accs_f32[0], true,false);
     accs_f32[0] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(q_reg.data_64[1], k_reg.data_64[1], accs_f32[0], true,false);
 #else
@@ -1607,7 +1634,7 @@ __forceinline__ __device__ void qk_gemm(const __fp16x8_t& q_data, Element* k_lds
 #endif
 
     k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset + 1 * n_offset);
-#if defined(__gfx938__)
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
     accs_f32[1] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(q_reg.data_64[0], k_reg.data_64[0], accs_f32[1], true,false);
     accs_f32[1] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(q_reg.data_64[1], k_reg.data_64[1], accs_f32[1], true,false);
 #else
@@ -1619,7 +1646,7 @@ __forceinline__ __device__ void qk_gemm(const __fp16x8_t& q_data, Element* k_lds
     
     k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset + 2 * n_offset);
     // k_reg.data_128 = __builtin_hcu_ds_read_matrix_trans_format_bf16((__attribute__((address_space(3))) short*)(k_lds_read_ptr), 2 * n_offset + k_offset, 2, 1, 0);
-#if defined(__gfx938__)
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
     accs_f32[2] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(q_reg.data_64[0], k_reg.data_64[0], accs_f32[2], true,false);
     accs_f32[2] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(q_reg.data_64[1], k_reg.data_64[1], accs_f32[2], true,false);
 #else
@@ -1628,7 +1655,7 @@ __forceinline__ __device__ void qk_gemm(const __fp16x8_t& q_data, Element* k_lds
 #endif
     k_reg.data_128 = *reinterpret_cast<__fp16x8_t*>(k_lds_read_ptr + k_offset + 3 * n_offset);
     // k_reg.data_128 = __builtin_hcu_ds_read_matrix_trans_format_bf16((__attribute__((address_space(3))) short*)(k_lds_read_ptr), 3 * n_offset + k_offset, 2, 1, 0);
-#if defined(__gfx938__)
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
     accs_f32[3] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(q_reg.data_64[0], k_reg.data_64[0], accs_f32[3], true,false);
     accs_f32[3] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(q_reg.data_64[1], k_reg.data_64[1], accs_f32[3], true,false);
 #else
@@ -1655,7 +1682,7 @@ __forceinline__ __device__ void pv_gemm(const __fp16x4_t& p, int v_lds_read_ptr,
     Bf16_storage v_reg;
 
     v_reg.data_128 = __builtin_amdgcn_ds_read_m32x16f16_alt((__attribute__((address_space(3))) __fp16*)(v_lds_read_ptr), k_offset + (n_idx_val % 4) * n_offset); 
-#if defined(__gfx938__)
+#if defined(__gfx938__) && __has_builtin(__builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts)
     acco_f32[n_idx_val * 2] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(p, v_reg.data_64[0], acco_f32[n_idx_val * 2], true, false); 
     acco_f32[n_idx_val * 2 + 1] = __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(p, v_reg.data_64[1], acco_f32[n_idx_val * 2 + 1], true, false); 
 #else

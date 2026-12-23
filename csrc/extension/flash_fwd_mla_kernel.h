@@ -1018,7 +1018,9 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_nope_pe_gfx93
     Tensor cQ_nope = make_identity_tensor(make_shape(size<0>(gQ_nope), size<1>(gQ_nope)));
     Tensor tQpQ_nope = make_tensor<bool>(make_shape(size<2>(tQgQ_nope)));
    
-    // if (threadIdx.x < 128)
+    // copy atom 的 M 方向是 32 行，而 kBlockM 只有 16 行；高位线程（tidx>=128，
+    // 对应 copy atom 的第 16~31 行）会越界读 Q 并越界写 sQ，必须屏蔽。
+    if (threadIdx.x < 128)
     {
         for (int m = 0; m < size<1>(tQgQ_nope); m++)
         {
@@ -1693,8 +1695,8 @@ __forceinline__ __device__ void compute_attn_1rowblock_splitkv_mla_fp8_nope_pe_g
     Tensor cQ_nope = make_identity_tensor(make_shape(size<0>(gQ_nope), size<1>(gQ_nope)));
     Tensor tQpQ_nope = make_tensor<bool>(make_shape(size<2>(tQgQ_nope)));
    
-    // if (threadIdx.x < 128)
-    // if constexpr (std::is_same_v<Element_O, cutlass::bfloat16_t>)
+    // 同上：copy atom 覆盖 32 行而 kBlockM 为 16，需屏蔽高位线程避免越界。
+    if (threadIdx.x < 128)
     {
         for (int m = 0; m < size<1>(tQgQ_nope); m++)
         {

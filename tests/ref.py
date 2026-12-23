@@ -62,15 +62,37 @@ def ref_sparse_attn_decode(
     assert p.h_kv == 1
     assert p.decode is not None
     b = p.decode.b
+    # Bound the FP32 gather in the reference only. Each request is independent,
+    # but the softmax must still see both KV scopes and every selected key.
+    keys = t.kv_scope.indices_in_kvcache.size(-1)
+    if t.extra_kv_scope is not None:
+        keys += t.extra_kv_scope.indices_in_kvcache.size(-1)
+    bytes_per_request = p.s_q * keys * p.d_qk * torch.float32.itemsize
+    chunk = max(1, (256 << 20) // max(1, bytes_per_request))
+    if b <= chunk:
+        return _ref_decode_batch(p, t, 0, b)
+
+    outputs, lses = zip(*(
+        _ref_decode_batch(p, t, start, min(start + chunk, b))
+        for start in range(0, b, chunk)
+    ))
+    return torch.cat(outputs, dim=0), torch.cat(lses, dim=0)
+
+
+def _ref_decode_batch(
+    p: TestParam, t: TestcaseForDecode, start: int, end: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    b = end - start
 
     def process_kv_scope(kv_scope: KVScope) -> Tuple[torch.Tensor, torch.Tensor]:
         assert kv_scope.indices_in_kvcache is not None
-        topk = kv_scope.indices_in_kvcache.size(-1)
-        indices_in_kv_cache_fixed = torch.clamp_min(kv_scope.indices_in_kvcache, 0) # Otherwise torch.index_select will complain
+        indices = kv_scope.indices_in_kvcache[start:end]
+        topk = indices.size(-1)
+        indices_in_kv_cache_fixed = torch.clamp_min(indices, 0) # Otherwise torch.index_select will complain
         gathered_kv = kv_scope.blocked_k.view(-1, p.d_qk).index_select(0, indices_in_kv_cache_fixed.view(-1)).view(b, p.s_q, topk, p.d_qk)  # [b, s_q, topk, d]
-        invalid_mask = kv_scope.indices_in_kvcache == -1
+        invalid_mask = indices == -1
         if kv_scope.topk_length is not None:
-            invalid_mask |= torch.arange(0, topk).view(1, 1, topk).broadcast_to(b, p.s_q, topk) >= kv_scope.topk_length.view(b, 1, 1)
+            invalid_mask |= torch.arange(topk, device=indices.device) >= kv_scope.topk_length[start:end].view(b, 1, 1)
         return gathered_kv, invalid_mask
     
     gathered_kv, invalid_mask = process_kv_scope(t.kv_scope)
@@ -81,7 +103,7 @@ def ref_sparse_attn_decode(
 
     gathered_kv = gathered_kv.view(b*p.s_q, -1, p.d_qk).float()
     gathered_kv[gathered_kv != gathered_kv] = 0.0
-    q = t.q.float().view(b*p.s_q, p.h_q, p.d_qk)
+    q = t.q[start:end].float().view(b*p.s_q, p.h_q, p.d_qk)
     attn_weight = q @ gathered_kv.transpose(-1, -2)  # [t.b*t.s_q, t.h_q, topk+extra_topk]
     attn_weight *= t.sm_scale
     attn_weight[invalid_mask.view(b*p.s_q, 1, -1).broadcast_to(b*p.s_q, p.h_q, invalid_mask.size(-1))] = float("-inf")

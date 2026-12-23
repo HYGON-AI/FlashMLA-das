@@ -36,11 +36,12 @@ def is_topklength_supported(d_qk) -> bool:
 def gen_testcase() -> List[RawTestParam]:
     correctness_cases = []
     corner_cases = []
+    num_heads = [16, 64, 128] if lib.is_decode_bf16_kvcache() else [16, 32, 64, 128]
     for d_qk in [576, 512]:
         for have_extra_k in ([False, True] if d_qk == 512 else [False]):
             for have_extra_topk_len in ([False, True] if have_extra_k else [False]):
                 for have_topk_len in ([False, True] if is_topklength_supported(d_qk) else [False]):
-                    for h_q in [16, 64, 128]:
+                    for h_q in num_heads:
                         cur_correctness_cases = [
                             RawTestParam(b, h_q, s_q, 1, s_k, is_varlen, topk,
                                         have_topk_length=have_topk_len,
@@ -138,11 +139,31 @@ def gen_testcase() -> List[RawTestParam]:
     ] + [
         # Peak perf cases
         RawTestParam(74*2, h_q, 2, 1, 32768, True, topk=16384, d_qk=d_qk)
-        for h_q in [16, 64, 128]
+        for h_q in num_heads
         for d_qk in [512, 576]
     ]
 
-    return correctness_cases + corner_cases + performance_cases
+    testcases = correctness_cases + corner_cases + performance_cases
+    # Seeds are assigned in execution order; keep the existing cases unchanged.
+    legacy_cases = [case for case in testcases if case.h_q != 32]
+    # Retain the H32 inputs used before moving these cases to the end.
+    h32_cases = [
+        dataclasses.replace(case, seed=index) if case.seed == -1 else case
+        for index, case in enumerate(testcases) if case.h_q == 32
+    ]
+    cases = legacy_cases + h32_cases
+    # MODEL1 main-only lengths, including the one-wave boundary on 72 CUs.
+    if not lib.is_decode_bf16_kvcache():
+        cases.extend(
+            RawTestParam(b, 64, sq, 1, 128, False, topk=128, d_qk=512,
+                         block_size=256, extra_block_size=64, extra_s_k=16384,
+                         extra_topk=extra, have_topk_length=True,
+                         have_extra_topk_length=False, enable_attn_sink=False,
+                         check_correctness=True, num_runs=0)
+            for b, sq in [(5, 1), (5, 6), (6, 6), (37, 1)]
+            for extra in (512, 2048)
+        )
+    return cases
 
 
 @dataclasses.dataclass
@@ -193,7 +214,7 @@ def test_flash_mla(p: TestParam) -> Result:
         kernel_names = result.get_kernel_names()
 
         if lib.is_decode_bf16_kvcache():
-            if get_gcn_arch_name() == "gfx936":
+            if get_gcn_arch_name() in ("gfx936", "gfx92a", "gfx928"):
                 main_kernel_names = [
                     "gfx93::fwd::sparse_attn_fwd_kernel<gfx93::fwd::KernelTemplate_B_H_64<",
                 ]
@@ -208,7 +229,10 @@ def test_flash_mla(p: TestParam) -> Result:
         else:
             main_kernel_names = [
                 "flash_fwd_splitkv_mla_fp8_sparse_kernel",
-                "flash_fwd_fixed_splitkv_mla_fp8_sparse_kernel"
+                "flash_fwd_fixed_splitkv_mla_fp8_sparse_kernel",
+                "flash_fwd_headshare8_ropewait_mla_fp8_sparse_kernel",
+                "flash_fwd_headshare8_nextraw_mla_fp8_sparse_kernel",
+                "flash_fwd_gpf_mla_fp8_sparse_kernel",
             ]
             combine_kernel_name = "flash_fwd_mla_combine_kernel"
         
@@ -289,9 +313,6 @@ def get_gcn_arch_name() -> str:
 
 
 def main():
-    if get_gcn_arch_name() == "gfx928":
-        print("[WARNING] gfx928 architecture is not supported.")
-        exit(0) 
     dtype = torch.bfloat16
     device = torch.device("cuda:0")
     torch.set_default_dtype(dtype)
@@ -321,6 +342,10 @@ def main():
         testcases = bf16_testcases
 
     print(f"{kk.colors['CYAN_BG']}{len(testcases)} testcases to run{kk.colors['CLEAR']}")
+    # Record the KV cache layout in the log: the FP8 layouts are selected by environment
+    # variables, and a failure list is only interpretable together with the layout used.
+    print("KV layouts: d_qk=576 -> %s | d_qk=512 -> %s"
+          % (lib.get_fp8_kvcache_layout(576), lib.get_fp8_kvcache_layout(512)), flush=True)
 
     is_no_cooldown = lib.is_no_cooldown()
     num_testcases_len = len(str(len(testcases)))
@@ -348,8 +373,12 @@ def main():
 
         if not result.is_correct:
             failed_cases.append(testcase)
-            import sys
-            sys.exit(1)
+            # Default is fail-fast: the first incorrect case ends the run. Set
+            # FLASH_MLA_TEST_NO_FAILFAST=1 to keep going and get the full picture; the summary
+            # at the end lists every failed case and the process exits non-zero.
+            if os.environ.get("FLASH_MLA_TEST_NO_FAILFAST", "").lower() not in ("1", "true", "yes", "y"):
+                import sys
+                sys.exit(1)
 
     console = rich.console.Console(width=120)
     table = rich.table.Table(show_header=True, header_style="bold cyan")
@@ -397,6 +426,10 @@ def main():
         print(f"{kk.colors['RED_BG']}{num_correct_testcases}/{num_correctness_cases} correctness cases passed{kk.colors['CLEAR']}")
         for t in failed_cases:
             print(f"\t{t},")
+
+    if failed_cases:
+        import sys
+        sys.exit(1)
 
     valid_achieved_tflops = [result.achieved_tflops for _, result in results if result.achieved_tflops > 0.1]
     if len(valid_achieved_tflops) > 0:

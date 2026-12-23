@@ -1711,16 +1711,17 @@ compute_attn_1rowblock_splitkv_mla_gfx928(const DenseAttnDecodeParams& params,
             // asm volatile("s_barrier\n\t");
             
 
-            // 读取16-17
-            flash::buffer_load_copy<false, true, true>(gK, buffer[1], T::NUM_K_TILES - 2, params.k_row_stride, offset_k, seqlen_k - n_block * kBlockN);
-            flash::buffer_load_copy<false, true, true>(gK, buffer[2], T::NUM_K_TILES - 1, params.k_row_stride, offset_k, seqlen_k - n_block * kBlockN);
-            
+            if constexpr (k0_lds_loops < T::NUM_K_TILES) {
+                // 读取16-17
+                flash::buffer_load_copy<false, true, true>(gK, buffer[1], T::NUM_K_TILES - 2, params.k_row_stride, offset_k, seqlen_k - n_block * kBlockN);
+                flash::buffer_load_copy<false, true, true>(gK, buffer[2], T::NUM_K_TILES - 1, params.k_row_stride, offset_k, seqlen_k - n_block * kBlockN);
 
-            flash::buffer_to_tensor(buffer[1], tSrK_smem, T::NUM_K_TILES - 2);
-            hute::gemm(tiled_mma, tSrQ(_, _, T::NUM_K_TILES - 2), tSrK_smem(_, _, T::NUM_K_TILES - 2), acc_s);
+                flash::buffer_to_tensor(buffer[1], tSrK_smem, T::NUM_K_TILES - 2);
+                hute::gemm(tiled_mma, tSrQ(_, _, T::NUM_K_TILES - 2), tSrK_smem(_, _, T::NUM_K_TILES - 2), acc_s);
 
-            flash::buffer_to_tensor(buffer[2], tSrK_smem, T::NUM_K_TILES - 1);
-            hute::gemm(tiled_mma, tSrQ(_, _, T::NUM_K_TILES - 1), tSrK_smem(_, _, T::NUM_K_TILES - 1), acc_s);
+                flash::buffer_to_tensor(buffer[2], tSrK_smem, T::NUM_K_TILES - 1);
+                hute::gemm(tiled_mma, tSrQ(_, _, T::NUM_K_TILES - 1), tSrK_smem(_, _, T::NUM_K_TILES - 1), acc_s);
+            }
             __builtin_amdgcn_sched_barrier(0);
             asm volatile("s_barrier\n\t");
             __builtin_amdgcn_sched_barrier(0);
@@ -1904,7 +1905,7 @@ flash_fwd_splitkv_mla_kernel(const DenseAttnDecodeParams params) {
         if (batch_idx > sched_meta.begin_req_idx) {
             __syncthreads(); 
         }
-        #if defined(__gfx928__)
+        #if defined(__gfx928__) || defined(__gfx92a__)
         compute_attn_1rowblock_splitkv_mla_gfx928<T>(params, batch_idx, bidh, m_block, n_split_idx, 
             seqlen_k, start_block_idx, end_block_idx, is_no_split
         );
@@ -2631,7 +2632,7 @@ void run_flash_splitkv_mla_kernel_impl(DenseAttnDecodeParams &params) {
 
     BOOL_SWITCH(params.is_causal, Is_causal, [&] {
         if constexpr (HeadDimK == 576) {
-            if (params.h_q  >= 64 && params.h_k == 1 && !params.is_gfx928) {
+            if (params.h_q  >= 64 && params.h_k == 1 && !params.is_gfx92x) {
                 using T = Traits_Block_M_64<InputT, Is_causal, 576, 512>;
                 constexpr size_t smem_size = 16384 + 4096;
                 if (params.use_split_kv)
