@@ -45,7 +45,7 @@ AICC_FLAGS = [
     "-mllvm=-hcu-pre-emit-load-store-opt=false",
     "-mllvm=-amdgpu-early-inline-all=true",
     "-mllvm=-amdgpu-function-calls=false",
-    "-fno-finite-math-only", "-DDCU_ASM", "-w",
+    "-fno-finite-math-only", "-w",
 ]
 
 H, T, D = 16, 32, 128
