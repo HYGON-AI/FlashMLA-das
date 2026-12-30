@@ -16,25 +16,26 @@ set -u
 export ROCM_HOME=/opt/dtk
 export PIP_TRUSTED_HOST
 PIP_TRUSTED_HOST="$(python -c 'import os, urllib.parse; print(urllib.parse.urlsplit(os.environ["PYPI_URL"]).hostname)')"
-export PIP_INDEX_URL="${PYPI_URL%/}/das_nightly/dtk2610/+simple"
+export PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk2610/+simple"
+das_index="${PYPI_URL%/}/das_nightly/dtk2610/+simple"
 python -c 'import sys; assert sys.version_info[:2] == (3, 12)'
 python -m pip install packaging
 if [[ $1 == build ]]; then
-  python ci_script/nightly.py "$PIP_INDEX_URL" "$TORCH_VERSION" "$TRITON_VERSION" > nightly.txt
+  python ci_script/nightly.py "$das_index" "$TORCH_VERSION" "$TRITON_VERSION" > nightly.txt
 fi
 cat nightly.txt
 export PIP_CONSTRAINT
 PIP_CONSTRAINT="$(mktemp)"
 cat nightly.txt > "$PIP_CONSTRAINT"
 printf 'numpy==1.26.2\npandas==2.2.3\n' >> "$PIP_CONSTRAINT"
-python -m pip install -r nightly.txt numpy pandas
+python -m pip install --extra-index-url "$das_index" -r nightly.txt numpy pandas
 python -c 'import torch, triton; assert torch.version.hip; print(torch.__version__, triton.__version__)'
 
 if [[ $1 == build ]]; then
   bash ci_script/build_wheel_and_manylinux.sh
   exit 0
 fi
-python -m pip install --upgrade --no-cache-dir --only-binary=optest \
+python -m pip install --upgrade --force-reinstall --no-cache-dir --only-binary=optest \
   -i "${PYPI_URL%/}/open/deps/+simple/" --no-deps optest
 optest_version=$(python -c 'from importlib.metadata import version; print(version("optest"))')
 python -m pip install "optest==$optest_version"

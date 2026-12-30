@@ -68,7 +68,7 @@ jobs:
           echo "::add-mask::$PYPI_URL"
           source /opt/dtk/env.sh
           git config --global --add safe.directory "$PWD"
-          python -m pip install ciupload -i "${PYPI_URL%/}/open/deps/+simple/" \
+          python -m pip install ciupload -i "${PYPI_URL%/}/nightly/dtk2610/+simple/" \
             --trusted-host "$(python -c 'import os, urllib.parse; print(urllib.parse.urlsplit(os.environ["PYPI_URL"]).hostname)')"
           CIUpload REPAIR --dtk_version 2610 --torch_version '${{ matrix.torch }}' \
             --git_commit "${GITHUB_SHA:0:6}" --outputdir output -f dist/*manylinux*.whl
