@@ -1,0 +1,78 @@
+name: FlashMLA HCU
+on:
+  pull_request_target:
+    branches: [sync/hcu-20261222]
+    types: [opened, reopened, synchronize, labeled, unlabeled, closed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: >-
+    hcu-${{ (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
+    github.event.label.name == 'ready-hcu') && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  approve:
+    runs-on: ubuntu-latest
+    if: >-
+      github.repository == 'HYGON-AI/FlashMLA-das' &&
+      ((github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action)) ||
+      (github.event.action == 'labeled' && github.event.label.name == 'ready-hcu'))
+    steps:
+      - name: Verify current fork head and maintainer approval
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_ACTOR/permission" \
+            --jq .permission | grep -Ex 'admin|write|maintain'
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e --arg sha "$HEAD_SHA" \
+            '.state == "open" and .head.sha == $sha and any(.labels[]; .name == "ready-hcu")'
+
+      - name: Check repository variables
+        env:
+          HARBOR_SITE: ${{ vars.HARBOR_SITE }}
+          PYPI_URL: ${{ vars.PYPI_URL }}
+          AICC_INSTALLER_URL: ${{ vars.AICC_INSTALLER_URL }}
+        run: |
+          : "${HARBOR_SITE:?Registry is unavailable}" "${PYPI_URL:?Package index is unavailable}" "${AICC_INSTALLER_URL:?Installer is unavailable}"
+
+  matrix:
+    needs: approve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {torch: '2.13.0', triton: '3.7.0'}
+          - {torch: '2.11.0', triton: '3.6.0'}
+    uses: ./.github/workflows/hcu-wheel.yml
+    with:
+      torch: ${{ matrix.torch }}
+      triton: ${{ matrix.triton }}
+
+  report:
+    needs: [approve, matrix]
+    if: always() && needs.approve.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          sparse-checkout: ci_script
+      - name: Summarize all four test jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.matrix.result }}
+        run: python3 ci_script/pr_report.py
