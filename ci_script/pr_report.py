@@ -29,33 +29,27 @@ def counts(blob):
     return len(cases) - failed - errors - skipped, failed, errors, skipped
 
 
-def comment(run, body):
-    owner = run["head_repository"]["owner"]["login"]
-    prs = json.loads(api("pulls", "-X", "GET", "-f", "base=sync/hcu-20261222",
-                         "-f", f"head={owner}:{run['head_branch']}"))
-    for pr in prs:
-        if pr["head"]["sha"] != run["head_sha"] or pr["head"]["repo"]["id"] != run["head_repository"]["id"]:
-            continue
-        path = f"issues/{pr['number']}/comments"
-        comments = json.loads(api(path, "--paginate", "--slurp"))
-        for page in comments:
-            for item in page:
-                if item["user"]["login"] == "github-actions[bot]" and item["body"].startswith(MARKER):
-                    api(f"issues/comments/{item['id']}", "-X", "PATCH", "-f", f"body={body}")
-                    return
-        api(path, "-f", f"body={body}")
+def comment(pr, body):
+    current = json.loads(api(f"pulls/{pr['number']}"))
+    if current["state"] != "open" or current["head"]["sha"] != pr["head"]["sha"]:
+        return
+    path = f"issues/{pr['number']}/comments"
+    comments = json.loads(api(path, "--paginate", "--slurp"))
+    for page in comments:
+        for item in page:
+            if item["user"]["login"] == "github-actions[bot]" and item["body"].startswith(MARKER):
+                api(f"issues/comments/{item['id']}", "-X", "PATCH", "-f", f"body={body}")
+                return
+    api(path, "-f", f"body={body}")
 
 
 MARKER = "<!-- flashmla-hcu -->"
 if __name__ == "__main__":
     repo = os.environ["GITHUB_REPOSITORY"]
-    run = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()).get("workflow_run")
-    run_id = run["id"] if run else os.environ["GITHUB_RUN_ID"]
-    if run:
-        jobs = json.loads(api(f"actions/runs/{run_id}/jobs"))["jobs"]
-        if not any(j["name"] == "report" and j["conclusion"] != "skipped" for j in jobs):
-            sys.exit(0)
-    result = run["conclusion"] if run else os.environ["RESULT"]
+    pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()).get("pull_request")
+    run_id = os.environ["GITHUB_RUN_ID"]
+    result = os.environ["RESULT"]
+    sha = pr["head"]["sha"] if pr else os.environ["GITHUB_SHA"]
     url = f"https://github.com/{repo}/actions/runs/{run_id}"
     artifacts = json.loads(api(f"actions/runs/{run_id}/artifacts"))["artifacts"]
     rows = []
@@ -81,14 +75,14 @@ if __name__ == "__main__":
                 rows.append(row + f" — | — | — | — | Invalid or incomplete {link} |")
                 ok = False
     verdict = "PASS" if ok else "FAILED / INCOMPLETE"
-    body = "\n".join([MARKER, f"### FlashMLA HCU · {verdict}", f"[Actions run]({url}) · {result}", "",
+    body = "\n".join([MARKER, f"### FlashMLA HCU · {verdict}", f"[Actions run]({url}) · {sha[:12]} · {result}", "",
                       "| Torch / Triton | HCU | Passed scripts | Failed | Errors | Skipped | Reports |",
                       "|---|---|---:|---:|---:|---:|---|", *rows])
     print(body)
     print(f"::notice::FlashMLA HCU {verdict} — {url}")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
         print(body, file=summary)
-    if run:
-        comment(run, body)
-    elif not ok:
+    if pr:
+        comment(pr, body)
+    if not ok:
         sys.exit(1)

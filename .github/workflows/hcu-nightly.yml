@@ -1,0 +1,77 @@
+name: FlashMLA nightly
+on:
+  push:
+    branches: [sync/hcu-20261222]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  matrix:
+    if: github.repository == 'HYGON-AI/FlashMLA-das'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {torch: '2.13.0', triton: '3.7.0'}
+          - {torch: '2.11.0', triton: '3.6.0'}
+    uses: ./.github/workflows/hcu-wheel.yml
+    with:
+      torch: ${{ matrix.torch }}
+      triton: ${{ matrix.triton }}
+
+  report:
+    needs: matrix
+    if: always() && needs.matrix.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          sparse-checkout: ci_script
+      - name: Summarize all four test jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.matrix.result }}
+        run: python3 ci_script/pr_report.py
+
+  publish:
+    needs: report
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      actions: read
+    strategy:
+      matrix:
+        torch: ['2.13.0', '2.11.0']
+    runs-on: hygon-build
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12@sha256:53a585e2d810c7f83245b3646cd1e13c0559d665a667deeaa4b876f24cc90f79
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: wheel-${{ matrix.torch }}
+      - name: Repair and record nightly
+        shell: bash
+        env:
+          PYPI_URL: ${{ vars.PYPI_URL }}
+          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          : "${PYPI_PASSWORD:?Missing PYPI_PASSWORD}"
+          echo "::add-mask::$PYPI_URL"
+          source /opt/dtk/env.sh
+          git config --global --add safe.directory "$PWD"
+          python -m pip install ciupload -i "${PYPI_URL%/}/open/deps/+simple/" \
+            --trusted-host "$(python -c 'import os, urllib.parse; print(urllib.parse.urlsplit(os.environ["PYPI_URL"]).hostname)')"
+          CIUpload REPAIR --dtk_version 2610 --torch_version '${{ matrix.torch }}' \
+            --git_commit "${GITHUB_SHA:0:6}" --outputdir output -f dist/*manylinux*.whl
+          test -f output/*.whl
+          CIUpload NIGHTLY --devpi_url "$PYPI_URL" --password "$PYPI_PASSWORD" \
+            --dtk_version 2610 -f output/*.whl --record

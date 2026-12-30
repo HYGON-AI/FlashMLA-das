@@ -7,7 +7,7 @@ for url in "$PYPI_URL" "$AICC_INSTALLER_URL"; do
   echo "::add-mask::$url"
 done
 git config --global --add safe.directory "$PWD"
-git switch -C ci-flashmla
+git checkout -b ci-flashmla
 curl -fsSL --retry 3 "$AICC_INSTALLER_URL" -o /tmp/hcu_llvm_installer.sh
 bash /tmp/hcu_llvm_installer.sh --major 2.0.0 --dtk-dir /opt/dtk
 # shellcheck source=/dev/null
@@ -40,10 +40,10 @@ optest_version=$(python -c 'from importlib.metadata import version; print(versio
 python -m pip install "optest==$optest_version"
 python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
 cd /tmp
-python -c 'import torch, flash_mla; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0), flash_mla.__file__)'
+python -c 'import torch, flash_mla; assert torch.cuda.device_count() == 1; print(torch.cuda.get_device_name(0), flash_mla.__file__)'
 cd "$OLDPWD"
 rc=0
-optest --op_name flashmla --test_mode all --test_dir "$PWD" 2>&1 | tee optest.log || rc=$?
+optest --op_name flashmla --test_mode all --test_dir "$PWD" --gpus 0 2>&1 | tee optest.log || rc=$?
 run=$(sed -nE 's|^[[:space:]]*output=(/op_test_output/flashmla/[a-zA-Z0-9_.-]+)[[:space:]]*$|\1|p' optest.log | tail -1)
 if [[ -z "$run" || ! -f "$run/.optest-results.json" ]]; then
   echo 'Missing optest results' >&2

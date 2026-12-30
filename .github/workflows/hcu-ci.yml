@@ -1,10 +1,8 @@
 name: FlashMLA HCU
 on:
-  pull_request:
+  pull_request_target:
     branches: [sync/hcu-20261222]
     types: [opened, reopened, synchronize, labeled, unlabeled, closed]
-  push:
-    branches: [sync/hcu-20261222]
 
 permissions:
   contents: read
@@ -13,8 +11,7 @@ permissions:
 
 concurrency:
   group: >-
-    hcu-${{ github.event_name == 'pull_request' &&
-    (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
+    hcu-${{ (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
     github.event.label.name == 'ready-hcu') && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
@@ -23,13 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     if: >-
       github.repository == 'HYGON-AI/FlashMLA-das' &&
-      (github.event_name == 'push' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
+      ((github.event.pull_request.head.repo.full_name == github.repository &&
       contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action)) ||
       (github.event.action == 'labeled' && github.event.label.name == 'ready-hcu'))
     steps:
       - name: Verify current fork head and maintainer approval
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        if: github.event.pull_request.head.repo.full_name != github.repository
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.number }}
@@ -65,53 +61,18 @@ jobs:
     needs: [approve, matrix]
     if: always() && needs.approve.result != 'skipped'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
           sparse-checkout: ci_script
       - name: Summarize all four test jobs
         env:
           GH_TOKEN: ${{ github.token }}
           RESULT: ${{ needs.matrix.result }}
         run: python3 ci_script/pr_report.py
-
-  publish:
-    needs: report
-    if: github.event_name == 'push' && github.repository == 'HYGON-AI/FlashMLA-das'
-    permissions:
-      contents: read
-      pull-requests: read
-      checks: read
-      actions: read
-    strategy:
-      matrix:
-        torch: ['2.13.0', '2.11.0']
-    runs-on: hygon-build
-    container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12@sha256:53a585e2d810c7f83245b3646cd1e13c0559d665a667deeaa4b876f24cc90f79
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: wheel-${{ matrix.torch }}
-      - name: Repair and record nightly
-        shell: bash
-        env:
-          PYPI_URL: ${{ vars.PYPI_URL }}
-          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          : "${PYPI_PASSWORD:?Missing PYPI_PASSWORD}"
-          echo "::add-mask::$PYPI_URL"
-          source /opt/dtk/env.sh
-          git config --global --add safe.directory "$PWD"
-          python -m pip install ciupload -i "${PYPI_URL%/}/open/deps/+simple/" \
-            --trusted-host "$(python -c 'import os, urllib.parse; print(urllib.parse.urlsplit(os.environ["PYPI_URL"]).hostname)')"
-          CIUpload REPAIR --dtk_version 2610 --torch_version '${{ matrix.torch }}' \
-            --git_commit "${GITHUB_SHA:0:6}" --outputdir output -f dist/*manylinux*.whl
-          test -f output/*.whl
-          CIUpload NIGHTLY --devpi_url "$PYPI_URL" --password "$PYPI_PASSWORD" \
-            --dtk_version 2610 -f output/*.whl --record

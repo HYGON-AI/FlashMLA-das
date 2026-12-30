@@ -16,8 +16,8 @@ bash ci_script/hcu.sh build
 
 脚本切换到本地 ci-flashmla 分支，安装 AICC 2.0.0，从 das_nightly/dtk2610 选择匹配当前 Python、DTK 和 Torch 的最新 wheel，记录到 nightly.txt。已加载 /opt/dtk/env.sh 且有 hipcc、aicc 和对应 HIP Torch 时可直接执行 `bash ci_script/build_wheel_and_manylinux.sh`。它安装构建依赖，初始化子模块，执行 FLASH_MLA_OPT=1 的 bdist_wheel 和 auditwheel repair。dist 下应各有一个原始和 manylinux wheel。
 
-在相同提交的干净测试容器中放入 nightly.txt 和 dist，设置相同变量，运行 `bash ci_script/hcu.sh test`。它安装对应依赖和 open/deps 的最新 optest，用 manylinux wheel 执行 `optest --op_name flashmla --test_mode all --test_dir "$PWD"`。检查 reports/junit.xml 和 HTML。JUnit 按脚本计数。任一阶段无通过脚本、测试失败或报告缺失均不能发布。
+在相同提交的干净测试容器中放入 nightly.txt 和 dist，设置相同变量，运行 `bash ci_script/hcu.sh test`。它安装对应依赖和 open/deps 的最新 optest，用 manylinux wheel 执行 `optest --op_name flashmla --test_mode all --test_dir "$PWD" --gpus 0`。检查 reports/junit.xml 和 HTML。JUnit 按脚本计数。任一阶段无通过脚本、测试失败或报告缺失均不能发布。
 
 ### GitHub Actions
 
-上游仓库变量为 HARBOR_SITE（镜像仓库主机及端口）、PYPI_URL、AICC_INSTALLER_URL。变量仅用于避免地址进入代码，不存放凭据。fork 每次更新需维护者检查代码和工作流，移除并重新添加 ready-hcu。同仓 PR 自动运行。report 作业汇总四组结果。默认分支需包含 hcu-pr-report.yml 和 ci_script/pr_report.py 才能自动更新 PR 评论。仅 sync/hcu-20261222 的 push 在全矩阵通过后使用 PYPI_PASSWORD Secret 执行 CIUpload REPAIR 和 NIGHTLY --record。
+上游仓库变量为 HARBOR_SITE（镜像仓库主机及端口）、PYPI_URL、AICC_INSTALLER_URL。变量仅用于避免地址进入代码，不存放凭据。fork 每次更新需维护者检查代码和工作流，移除并重新添加 ready-hcu。同仓 PR 自动运行。report 作业汇总四组结果。pull_request_target 使用上游受信任的工作流和报告脚本，需先在默认分支部署。只有只读构建和测试作业检出已审核的 PR 提交。仅 sync/hcu-20261222 的 push 在全矩阵通过后使用 PYPI_PASSWORD Secret 执行 CIUpload REPAIR 和 NIGHTLY --record。
