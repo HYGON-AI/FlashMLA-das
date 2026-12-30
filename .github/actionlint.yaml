@@ -1,0 +1,5 @@
+self-hosted-runner:
+  labels:
+    - hygon-build
+    - hygon-bw1100-1card
+    - hygon-bw1000-1card

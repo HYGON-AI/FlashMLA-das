@@ -21,11 +21,10 @@ jobs:
   build:
     runs-on: hygon-build
     timeout-minutes: 180
-    container: &dtk
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12@sha256:53a585e2d810c7f83245b3646cd1e13c0559d665a667deeaa4b876f24cc90f79
     steps:
-      - &checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -47,9 +46,13 @@ jobs:
         runner: [hygon-bw1100-1card, hygon-bw1000-1card]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
-    container: *dtk
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12@sha256:53a585e2d810c7f83245b3646cd1e13c0559d665a667deeaa4b876f24cc90f79
     steps:
-      - *checkout
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: wheel-${{ inputs.torch }}

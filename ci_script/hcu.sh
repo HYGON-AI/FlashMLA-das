@@ -10,10 +10,12 @@ git config --global --add safe.directory "$PWD"
 git switch -C ci-flashmla
 curl -fsSL --retry 3 "$AICC_INSTALLER_URL" -o /tmp/hcu_llvm_installer.sh
 bash /tmp/hcu_llvm_installer.sh --major 2.0.0 --dtk-dir /opt/dtk
+# shellcheck source=/dev/null
 source /opt/dtk/env.sh
 set -u
 export ROCM_HOME=/opt/dtk
-export PIP_TRUSTED_HOST="$(python -c 'import os, urllib.parse; print(urllib.parse.urlsplit(os.environ["PYPI_URL"]).hostname)')"
+export PIP_TRUSTED_HOST
+PIP_TRUSTED_HOST="$(python -c 'import os, urllib.parse; print(urllib.parse.urlsplit(os.environ["PYPI_URL"]).hostname)')"
 export PIP_INDEX_URL="${PYPI_URL%/}/das_nightly/dtk2610/+simple"
 python -c 'import sys; assert sys.version_info[:2] == (3, 12)'
 python -m pip install packaging
@@ -21,7 +23,8 @@ if [[ $1 == build ]]; then
   python ci_script/nightly.py "$PIP_INDEX_URL" "$TORCH_VERSION" "$TRITON_VERSION" > nightly.txt
 fi
 cat nightly.txt
-export PIP_CONSTRAINT="$(mktemp)"
+export PIP_CONSTRAINT
+PIP_CONSTRAINT="$(mktemp)"
 cat nightly.txt > "$PIP_CONSTRAINT"
 printf 'numpy==1.26.2\npandas==2.2.3\n' >> "$PIP_CONSTRAINT"
 python -m pip install -r nightly.txt numpy pandas
@@ -42,6 +45,9 @@ cd "$OLDPWD"
 rc=0
 optest --op_name flashmla --test_mode all --test_dir "$PWD" 2>&1 | tee optest.log || rc=$?
 run=$(sed -nE 's|^[[:space:]]*output=(/op_test_output/flashmla/[a-zA-Z0-9_.-]+)[[:space:]]*$|\1|p' optest.log | tail -1)
-test -n "$run" && test -f "$run/.optest-results.json" || { echo 'Missing optest results' >&2; exit 1; }
+if [[ -z "$run" || ! -f "$run/.optest-results.json" ]]; then
+  echo 'Missing optest results' >&2
+  exit 1
+fi
 python ci_script/flashmla_report.py "$run" reports "$rc"
 exit "$rc"
