@@ -27,32 +27,40 @@ jobs:
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12@sha256:53a585e2d810c7f83245b3646cd1e13c0559d665a667deeaa4b876f24cc90f79
     steps:
-      - name: Reject unsafe runner configuration before PR checkout
+      - name: Load the runner guard from the trusted workflow commit
         if: inputs.source_sha != ''
-        shell: bash
-        run: |
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          for path in /var/run/docker.sock /run/containerd/containerd.sock /var/run/secrets/kubernetes.io/serviceaccount/token /ci_public; do
-            if [[ -S "$path" || -f "$path" || -w "$path" ]]; then
-              echo "::error::Unsafe runner access to $path"
-              exit 1
-            fi
-          done
-          caps=$(awk '/^CapEff:/ {print $2}' /proc/self/status)
-          [[ -n "$caps" ]]
-          (( (16#$caps & 0x200000) == 0 ))  # CAP_SYS_ADMIN
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          path: control
+      - name: Verify runner before PR checkout
+        if: inputs.source_sha != ''
+        run: bash control/.github/scripts/hcu-guard.sh check
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           ref: ${{ inputs.source_sha || github.sha }}
           fetch-depth: 0
-      - run: bash ci_script/hcu.sh build
+          path: source
+      - name: Run build
+        working-directory: source
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          if [[ -n "$SOURCE_SHA" ]]; then
+            bash ../control/.github/scripts/hcu-guard.sh build
+          else
+            bash ci_script/hcu.sh build
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: wheel-${{ inputs.torch }}
           path: |
-            dist/*.whl
-            nightly.txt
+            source/dist/*.whl
+            source/nightly.txt
           if-no-files-found: error
           overwrite: true
 
@@ -67,33 +75,42 @@ jobs:
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12@sha256:53a585e2d810c7f83245b3646cd1e13c0559d665a667deeaa4b876f24cc90f79
     steps:
-      - name: Reject unsafe runner configuration before PR checkout
+      - name: Load the runner guard from the trusted workflow commit
         if: inputs.source_sha != ''
-        shell: bash
-        run: |
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          for path in /var/run/docker.sock /run/containerd/containerd.sock /var/run/secrets/kubernetes.io/serviceaccount/token /ci_public; do
-            if [[ -S "$path" || -f "$path" || -w "$path" ]]; then
-              echo "::error::Unsafe runner access to $path"
-              exit 1
-            fi
-          done
-          caps=$(awk '/^CapEff:/ {print $2}' /proc/self/status)
-          [[ -n "$caps" ]]
-          (( (16#$caps & 0x200000) == 0 ))  # CAP_SYS_ADMIN
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          path: control
+      - name: Verify runner before PR checkout
+        if: inputs.source_sha != ''
+        run: bash control/.github/scripts/hcu-guard.sh check
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           ref: ${{ inputs.source_sha || github.sha }}
           fetch-depth: 0
+          path: source
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: wheel-${{ inputs.torch }}
-      - run: bash ci_script/hcu.sh test
+          path: source
+      - name: Run test
+        working-directory: source
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          if [[ -n "$SOURCE_SHA" ]]; then
+            bash ../control/.github/scripts/hcu-guard.sh test
+          else
+            bash ci_script/hcu.sh test
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: junit-${{ inputs.torch }}-${{ matrix.runner }}
-          path: reports/
+          path: source/reports/
           if-no-files-found: warn
           overwrite: true
