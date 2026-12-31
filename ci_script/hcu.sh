@@ -6,6 +6,11 @@ for url in "$PYPI_URL" "$AICC_INSTALLER_URL"; do
   echo "::add-mask::${host%%:*}"
   echo "::add-mask::$url"
 done
+# Keep Git configuration and package caches writable inside the ARC container.
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  HOME=$(mktemp -d)
+  export HOME
+fi
 git config --global --add safe.directory "$PWD"
 if [[ "$(git rev-parse --abbrev-ref HEAD)" == HEAD ]]; then
   git checkout -b ci-flashmla
