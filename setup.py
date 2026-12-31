@@ -31,6 +31,9 @@ def get_features_args():
     return features_args
 
 def get_arch_flags():
+    # Explicit offload flags would override PyTorch's PYTORCH_ROCM_ARCH selection.
+    if os.getenv("PYTORCH_ROCM_ARCH"):
+        return []
     arch_flags = []
     arch_flags.append("--offload-arch=gfx938,gfx936,gfx928")
     return arch_flags
