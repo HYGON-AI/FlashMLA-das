@@ -58,8 +58,9 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::issue_kv_loads(const Sp
     int rel_idx_in_block = (uint32_t)token_index % (uint32_t)page_block_size;
     const int64_t offset_k = (int64_t)(block_index) * k_block_stride;
     uint8_t* gK_base;
-    if constexpr (MODEL_TYPE == ModelType::V32) {
-        // V32: K = 512 fp8 (4 个 128 段 scale) + 64 bf16 rope，scale 为 fp32 紧跟在 fp8 之后
+    if constexpr (MODEL_TYPE == ModelType::V32 || MODEL_TYPE == ModelType::NOPE512) {
+        // V32 / NOPE512: K = 512 fp8 (4 个 128 段 scale)，scale 为 fp32 紧跟在 fp8 之后。
+        // 区别只在 rope：V32 在其后再跟 64 维 bf16 rope，NOPE512 没有 rope 段。
         gK_base = k_ptr + offset_k + rel_idx_in_block * k_row_stride;
         float* scale_ptr = (float*)(gK_base + HEAD_DIM_NOPE);
         if (token_index == -1) {
@@ -73,8 +74,14 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::issue_kv_loads(const Sp
             for (int i = 0; i < 4; i++) pf.kA[i].data_128 = *((__fp16x8_t*)(gK_base + col_idx * 16 + (4 + i) * 64));
             for (int i = 0; i < 4; i++) pf.kB[i].data_128 = *((__fp16x8_t*)(gK_base + col_idx * 16 + i * 64));
         }
-        pf.rope0.data_128 = *((uint32x4_t*)(gK_base + col_idx * 16 * 2 + HEAD_DIM_NOPE + 16));
-        pf.rope1.data_128 = *((uint32x4_t*)(gK_base + col_idx * 16 * 2 + 8 * 2 + HEAD_DIM_NOPE + 16));
+        if constexpr (MODEL_TYPE == ModelType::V32) {
+            pf.rope0.data_128 = *((uint32x4_t*)(gK_base + col_idx * 16 * 2 + HEAD_DIM_NOPE + 16));
+            pf.rope1.data_128 = *((uint32x4_t*)(gK_base + col_idx * 16 * 2 + 8 * 2 + HEAD_DIM_NOPE + 16));
+        } else {
+            // NOPE512：没有 rope，保持零值（score 循环里也不会用到）
+            pf.rope0.data_128 = {0};
+            pf.rope1.data_128 = {0};
+        }
     } else {
         // MODEL1: K = 448 fp8 (每 64 一段 scale, 共 7 段) + 64 bf16 rope；scale 为 e8m0，存放在 block 末尾
         gK_base = k_ptr + offset_k + rel_idx_in_block * (HEAD_DIM_NOPE + HEAD_DIM_ROPE * 2);
@@ -132,7 +139,7 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::lds_direct_copy_q(const
     const int row_idx = lane_idx % 16;
     const int col_idx = lane_idx / 16;
     const int row_offset = row_idx;
-    if constexpr (MODEL_TYPE == ModelType::V32) {
+    if constexpr (IS_V32_LIKE) {
         int col_offset;
         if (k_idx == 2) {
             col_offset = k_idx * 256 + warp_idx * 8 + col_idx * 16;
@@ -144,6 +151,10 @@ KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::lds_direct_copy_q(const
             offset_v = -1;
         }
         if (k_idx == 2 && warp_idx >= 2) {
+            offset_v = -1;
+        }
+        // NOPE512 的 Q 只有 512 维（没有 rope），k_idx==2 整块掩掉避免越界读
+        if (IS_NOPE512 && k_idx == 2) {
             offset_v = -1;
         }
         const int offset_s = 0;
@@ -244,16 +255,18 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::compute
     // 需要的最大空间为 16 * 576 * 2
     Element* s_q = reinterpret_cast<Element *>(shared_memory);
 
-    if constexpr (MODEL_TYPE == ModelType::V32) {
+    if constexpr (IS_V32_LIKE) {
         const auto q_ptr = gQ.data().get();
         lds_direct_copy_q(q_ptr, params, s_q, head_block_idx, lane_idx, warp_idx, 0, 0);
         lds_direct_copy_q(q_ptr, params, s_q, head_block_idx, lane_idx, warp_idx, 1, 0);
         lds_direct_copy_q(q_ptr, params, s_q, head_block_idx, lane_idx, warp_idx, 0, 1);
         lds_direct_copy_q(q_ptr, params, s_q, head_block_idx, lane_idx, warp_idx, 1, 1);
+        // NOPE512 也照发这个 load，但 k_idx==2 在 lds_direct_copy_q 内部被 offset_v=-1 掩掉
+        // （buffer_load offen=-1 返回 0），这样下面所有 vmcnt 计数与 V32 完全一致。
         lds_direct_copy_q(q_ptr, params, s_q, head_block_idx, lane_idx, warp_idx, 2, 0);
         Element* s_q_read_ptr = s_q + lane_idx * 8;
         __builtin_amdgcn_sched_barrier(0);
-        asm volatile("s_waitcnt vmcnt(4) \n s_barrier"); 
+        asm volatile("s_waitcnt vmcnt(4) \n s_barrier");
         __builtin_amdgcn_sched_barrier(0);
         for (int k = 0; k < 4; k++) {
             for (int i = 0; i < 8; i++) {
@@ -422,10 +435,10 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::compute
         [[maybe_unused]] int rel_block_idx = IS_EXTRA_BLOCK ? (block_idx - args.num_orig_kv_blocks) : block_idx;
 
         // QK A: V32 -> k_idx 4..7 (dims 256..511)；MODEL1 -> k_idx 4..6 (dims 256..447)
-        constexpr int k_idx_a_end = MODEL_TYPE == ModelType::V32 ? 8 : 7;
+        constexpr int k_idx_a_end = IS_V32_LIKE ? 8 : 7;
         for (int k_idx = 4; k_idx < k_idx_a_end; k_idx++) {
             for (int j = 0; j < 16; j += 4) {
-                auto [rst0, rst1, rst2, rst3] = dequant_fp8_to_bf16(pf.kA[k_idx - 4], pf.scales[MODEL_TYPE == ModelType::V32 ? k_idx / 2 : k_idx], j);
+                auto [rst0, rst1, rst2, rst3] = dequant_fp8_to_bf16(pf.kA[k_idx - 4], pf.scales[IS_V32_LIKE ? k_idx / 2 : k_idx], j);
                 tSrK(j, 0, k_idx) = rst0;
                 tSrK(j + 1, 0, k_idx) = rst1;
                 tSrK(j + 2, 0, k_idx) = rst2;
@@ -476,7 +489,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::compute
         // QK B: k_idx 0..3 (dims 0..255)
         for (int k_idx = 0; k_idx < 4; k_idx++) {
             for (int j = 0; j < 16; j += 4) {
-                auto [rst0, rst1, rst2, rst3] = dequant_fp8_to_bf16(pf.kB[k_idx], pf.scales[MODEL_TYPE == ModelType::V32 ? k_idx / 2 : k_idx], j);
+                auto [rst0, rst1, rst2, rst3] = dequant_fp8_to_bf16(pf.kB[k_idx], pf.scales[IS_V32_LIKE ? k_idx / 2 : k_idx], j);
                 tSrK(j, 0, k_idx) = rst0;
                 tSrK(j + 1, 0, k_idx) = rst1;
                 tSrK(j + 2, 0, k_idx) = rst2;
@@ -544,7 +557,7 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::compute
     };
 
     const int col_idx_pf = lane_idx / 16;
-    if constexpr (MODEL_TYPE == ModelType::V32) {
+    if constexpr (IS_V32_LIKE) {
         for (int block_idx = args.start_block_idx; block_idx < args.end_block_idx; ++block_idx) {
             PfKV pf = issue_kv_loads(params, idx_of(block_idx, false), col_idx_pf, false);
             consume_block_pf(block_idx, pf, IsOrigBlock{});
@@ -748,9 +761,9 @@ void KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::run(const SparseAt
             KU_ASSERT(params.stride_extra_kv_row == BYTES_PER_TOKEN, "Each page block in extra KV cache must be contiguous for head64 sparse fp8 decoding attention in MODEL1");
         }
     } else {
-        KU_ASSERT(params.extra_kv == nullptr, "V3.2 does not support extra KV cache");
-        KU_ASSERT((params.topk_length != nullptr) == HAVE_TOPK_LENGTH, "V3.2 topk_length must match the HAVE_TOPK_LENGTH instantiation");
-        KU_ASSERT(params.stride_kv_row == 656);
+        KU_ASSERT(params.extra_kv == nullptr, "V3.2/NOPE512 does not support extra KV cache");
+        KU_ASSERT((params.topk_length != nullptr) == HAVE_TOPK_LENGTH, "V3.2/NOPE512 topk_length must match the HAVE_TOPK_LENGTH instantiation");
+        KU_ASSERT(params.stride_kv_row == (IS_NOPE512 ? 528 : 656));
     }
     auto mla_kernel = &flash_fwd_splitkv_mla_fp8_sparse_kernel<KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>>;
     constexpr size_t smem_size = 32768; // lds复用
@@ -775,9 +788,9 @@ void KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::run_fixed_split(
         KU_ASSERT(params.extra_kv == nullptr);
         KU_ASSERT(params.topk_length == nullptr);
     } else {
-        KU_ASSERT(params.extra_kv == nullptr, "V3.2 does not support extra KV cache");
-        KU_ASSERT((params.topk_length != nullptr) == HAVE_TOPK_LENGTH, "V3.2 topk_length must match the HAVE_TOPK_LENGTH instantiation");
-        KU_ASSERT(params.stride_kv_row == 656);
+        KU_ASSERT(params.extra_kv == nullptr, "V3.2/NOPE512 does not support extra KV cache");
+        KU_ASSERT((params.topk_length != nullptr) == HAVE_TOPK_LENGTH, "V3.2/NOPE512 topk_length must match the HAVE_TOPK_LENGTH instantiation");
+        KU_ASSERT(params.stride_kv_row == (IS_NOPE512 ? 528 : 656));
     }
 
     auto mla_kernel =

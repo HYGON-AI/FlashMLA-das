@@ -78,7 +78,13 @@ protected:
     void run_(const SparseAttnDecodeParams &params, const std::vector<FeatureT> &required_features) override {
         DISPATCH_MODEL_TYPE(params.model_type, MODEL_TYPE, [&]() {
             DISPATCH_NUM_HEADS(params.h_q, NUM_HEADS, [&]() {
-                gfx93::decode::sparse_fp8::run_flash_splitkv_mla_fp8_sparse_kernel<MODEL_TYPE, NUM_HEADS>(params);
+                // NOPE512 目前只实例化了 64 头（GLM-5.3-Flash: 64 头 / TP8 后按 h64 走）。
+                // 其它头数要支持，只需在 instantiations/ 下补同名 .cu 即可。
+                if constexpr (MODEL_TYPE != ModelType::NOPE512 || NUM_HEADS == 16 || NUM_HEADS == 64) {
+                    gfx93::decode::sparse_fp8::run_flash_splitkv_mla_fp8_sparse_kernel<MODEL_TYPE, NUM_HEADS>(params);
+                } else {
+                    TORCH_CHECK(false, "NOPE512 sparse fp8 decode only supports 16/64 q-heads, got ", params.h_q);
+                }
             });
         });
     }
@@ -204,6 +210,10 @@ sparse_attn_decode_interface(
         if (d_qk == 576 && d_v == 512) {
             // V3.2 style
             bytes_per_token = 512 + 64*2 + (512/128)*4;
+        } else if (d_qk == 512 && d_v == 512 && kv.size(3) == 528) {
+            // NOPE512 style: 512 fp8 latent + 4 × fp32 scale，无 rope
+            // （model_type 在本函数后面才推断，这里直接用行宽判断，避免前向引用）
+            bytes_per_token = 512 + 4 * (int)sizeof(float);
         } else if (d_qk == 512 && d_v == 512) {
             // MODEL1 style
             bytes_per_token = 448 + 64*2 + (448/64)*1 + 1;
@@ -233,7 +243,10 @@ sparse_attn_decode_interface(
     if (d_qk == 576) {
         model_type = ModelType::V32;
     } else if (d_qk == 512) {
-        model_type = ModelType::MODEL1;
+        // d_qk == 512 有两种 KV 行布局，靠行宽区分：
+        //   MODEL1 : 448 fp8 + 64 bf16 rope + 8B scale      = 584
+        //   NOPE512: 512 fp8 + 4×fp32 scale（无 rope 段）     = 528
+        model_type = (kv.size(3) == 528) ? ModelType::NOPE512 : ModelType::MODEL1;
     } else {
         TORCH_CHECK(false, "Unsupported d_qk: ", d_qk);
     }
@@ -274,6 +287,9 @@ sparse_attn_decode_interface(
         features.push_back(DecodeFeatures::V32_KVCACHE_FORMAT);
     } else if (model_type == ModelType::MODEL1) {
         features.push_back(DecodeFeatures::MODEL1_KVCACHE_FORMAT);
+    } else if (model_type == ModelType::NOPE512) {
+        // 复用 V32 的 kernel 路径（同样的 512 fp8 + 4 scale 行布局，只是没有 rope 段）
+        features.push_back(DecodeFeatures::V32_KVCACHE_FORMAT);
     } else {
         TORCH_CHECK(false, "Unsupported model type: ", (int)model_type);
     }
@@ -351,7 +367,7 @@ sparse_attn_decode_interface(
     const bool use_fixed_split =
         !disable_fixed_split &&
         arch.is_gfx938() &&
-        d_qk == 576 &&
+        (d_qk == 576 || model_type == ModelType::NOPE512) &&
         !have_extra_kcache &&
         !have_extra_topk_length &&
         topk % 64 == 0;
@@ -402,8 +418,12 @@ sparse_attn_decode_interface(
 
         DISPATCH_MODEL_TYPE(params.model_type, MODEL_TYPE, [&]() {
             DISPATCH_NUM_HEADS(params.h_q, NUM_HEADS, [&]() {
-                gfx93::decode::sparse_fp8::run_flash_fixed_splitkv_mla_fp8_sparse_kernel<
-                    MODEL_TYPE, NUM_HEADS>(params);
+                if constexpr (MODEL_TYPE != ModelType::NOPE512 || NUM_HEADS == 16 || NUM_HEADS == 64) {
+                    gfx93::decode::sparse_fp8::run_flash_fixed_splitkv_mla_fp8_sparse_kernel<
+                        MODEL_TYPE, NUM_HEADS>(params);
+                } else {
+                    TORCH_CHECK(false, "NOPE512 sparse fp8 decode only supports 16/64 q-heads, got ", params.h_q);
+                }
             });
         });
 

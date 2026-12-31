@@ -24,12 +24,21 @@ public:
     static constexpr int BLOCK_M = 16;
     static constexpr int NUM_M_BLOCKS = NUM_HEADS / BLOCK_M;
     static constexpr bool Is_causal = false;
+    static constexpr bool IS_NOPE512 = MODEL_TYPE == ModelType::NOPE512;
+    // NOPE512 的 KV 行布局与 V32 相同（512 fp8 + 4×fp32 scale），只是少了 rope 段，
+    // 因此除 rope 相关的 load/score 之外，其余结构性分支都跟 V32 一致。
+    static constexpr bool IS_V32_LIKE =
+        (MODEL_TYPE == ModelType::V32 || MODEL_TYPE == ModelType::NOPE512);
     static constexpr int HEAD_DIM_K = MODEL_TYPE == ModelType::V32 ? 576 : 512;
     static constexpr int HEAD_DIM_V = 512;
-    static constexpr int HEAD_DIM_ROPE = 64;
+    // NOPE512 没有 rope 段（qk_rope_head_dim=0），K 全部是 fp8 latent
+    static constexpr int HEAD_DIM_ROPE = IS_NOPE512 ? 0 : 64;
     static constexpr int HEAD_DIM_NOPE = HEAD_DIM_K - HEAD_DIM_ROPE;
 
-    static constexpr int NUM_SCALES = MODEL_TYPE == ModelType::V32 ? 4 : 8;  // For MODEL1: 7 fp8_e4m3 + 1 padding
+    // 每 128 维一个 fp32 scale：V32 512 维 → 4 段；NOPE512 512 维 → 4 段
+    // MODEL1 448 维每 64 维一个 e8m0 → 7 段 + 1 padding
+    static constexpr int NUM_SCALES =
+        (MODEL_TYPE == ModelType::V32 || IS_NOPE512) ? 4 : 8;  // For MODEL1: 7 fp8_e4m3 + 1 padding
 
     static constexpr int NUM_THREADS = 256;
     static constexpr int TOPK_BLOCK_SIZE = 64;

@@ -32,7 +32,9 @@ def get_features_args():
 
 def get_arch_flags():
     arch_flags = []
-    arch_flags.append("--offload-arch=gfx938,gfx936,gfx928")
+    # FLASH_MLA_ARCHES 只用于本地快速迭代（例如只编 gfx938），默认仍是全量三档
+    arches = os.getenv("FLASH_MLA_ARCHES", "gfx938,gfx936,gfx928")
+    arch_flags.append(f"--offload-arch={arches}")
     return arch_flags
 
 def get_code_object_version():
@@ -208,6 +210,8 @@ ext_modules.append(
             "csrc/gfx93/decode/sparse_fp8/instantiations/model1_persistent_h16.cu",
             "csrc/gfx93/decode/sparse_fp8/instantiations/model1_persistent_h64.cu",
             "csrc/gfx93/decode/sparse_fp8/instantiations/model1_persistent_h128.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/nope512_persistent_h64.cu",
+            "csrc/gfx93/decode/sparse_fp8/instantiations/nope512_persistent_h16.cu",
             "csrc/gfx93/decode/sparse_fp8/instantiations/v32_persistent_h16.cu",
             "csrc/gfx93/decode/sparse_fp8/instantiations/v32_persistent_h64.cu",
             "csrc/gfx93/decode/sparse_fp8/instantiations/v32_persistent_h128.cu",
