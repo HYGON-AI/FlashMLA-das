@@ -20,4 +20,4 @@ bash ci_script/hcu.sh build
 
 ### GitHub Actions
 
-上游仓库变量为 HARBOR_SITE（镜像仓库主机及端口）、PYPI_URL、AICC_INSTALLER_URL。变量仅用于避免地址进入代码，不存放凭据。fork 每次更新需维护者检查代码和工作流，移除并重新添加 ready-hcu。同仓 PR 自动运行。report 作业汇总四组结果。pull_request_target 使用上游受信任的工作流和报告脚本，需先在默认分支部署。只有只读构建和测试作业检出已审核的 PR 提交。仅 sync/hcu-20261222 的 push 在全矩阵通过后使用 PYPI_PASSWORD Secret 执行 CIUpload REPAIR 和 NIGHTLY --record。
+上游仓库变量为 HARBOR_SITE（镜像仓库主机及端口）、PYPI_URL、AICC_INSTALLER_URL。变量仅用于避免地址进入代码，不存放凭据。fork 每次更新需维护者检查代码和工作流，移除并重新添加 ready-hcu。同仓 PR 自动运行。report 作业汇总四组结果。pull_request_target 只负责授权和调度，main 上的 workflow_dispatch 再次核验 PR 与 SHA。按 .github/HCU_RUNNERS.md 确认三个池的隔离后，设置 HCU_FORK_RUNNERS_VERIFIED=true 才能运行 fork 测试。只有只读构建和测试作业检出已审核的 PR 提交。仅 sync/hcu-20261222 的 push 在全矩阵通过后使用 PYPI_PASSWORD Secret 执行 CIUpload REPAIR 和 NIGHTLY --record。

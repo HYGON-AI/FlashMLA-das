@@ -46,7 +46,11 @@ def comment(pr, body):
 MARKER = "<!-- flashmla-hcu -->"
 if __name__ == "__main__":
     repo = os.environ["GITHUB_REPOSITORY"]
-    pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()).get("pull_request")
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    pr = event.get("pull_request")
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        inputs = event["inputs"]
+        pr = {"number": int(inputs["pr"]), "head": {"sha": inputs["sha"]}}
     run_id = os.environ["GITHUB_RUN_ID"]
     result = os.environ["RESULT"]
     sha = pr["head"]["sha"] if pr else os.environ["GITHUB_SHA"]
