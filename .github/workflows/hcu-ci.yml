@@ -1,5 +1,13 @@
 name: FlashMLA HCU
 on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        type: string
+        required: true
+      sha:
+        type: string
+        required: true
   pull_request_target:
     branches: [sync/hcu-20261222]
     types: [opened, reopened, synchronize, labeled, unlabeled, closed]
@@ -11,31 +19,70 @@ permissions:
 
 concurrency:
   group: >-
-    hcu-${{ (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) ||
-    github.event.label.name == 'ready-hcu') && github.event.pull_request.number || github.run_id }}
+    hcu-${{ inputs.pr ||
+    ((github.event.action == 'synchronize' || github.event.action == 'closed' ||
+    (github.event.action == 'unlabeled' && github.event.label.name == 'ready-hcu')) &&
+    github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: true
 
 jobs:
-  approve:
+  dispatch:
+    # No checkout or PR code in the job that can dispatch workflows.
+    permissions:
+      actions: write
+      pull-requests: read
     runs-on: ubuntu-latest
     if: >-
       github.repository == 'HYGON-AI/FlashMLA-das' &&
+      github.event_name == 'pull_request_target' &&
       ((github.event.pull_request.head.repo.full_name == github.repository &&
       contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action)) ||
       (github.event.action == 'labeled' && github.event.label.name == 'ready-hcu'))
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - name: Verify current fork head and maintainer approval
         if: github.event.pull_request.head.repo.full_name != github.repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
         run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
           gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_ACTOR/permission" \
             --jq .permission | grep -Ex 'admin|write|maintain'
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e --arg sha "$HEAD_SHA" \
             '.state == "open" and .head.sha == $sha and any(.labels[]; .name == "ready-hcu")'
 
+      - name: Dispatch the trusted workflow on main
+        run: |
+          gh workflow run hcu-ci.yml --repo "$GITHUB_REPOSITORY" --ref main -f "pr=$PR" -f "sha=$HEAD_SHA"
+
+  approve:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'HYGON-AI/FlashMLA-das' && github.actor == 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Revalidate the approved head and runner isolation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.sha }}
+          VERIFIED: ${{ vars.HCU_FORK_RUNNERS_VERIFIED }}
+        run: |
+          [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          jq -e --arg sha "$HEAD_SHA" '.state == "open" and .base.ref == "sync/hcu-20261222" and .head.sha == $sha' <<<"$pr"
+          source_repo=$(jq -er '.head.repo.full_name' <<<"$pr")
+          if [[ "$source_repo" != "$GITHUB_REPOSITORY" ]]; then
+            test "$GITHUB_RUN_ATTEMPT" = 1
+            jq -e 'any(.labels[]; .name == "ready-hcu")' <<<"$pr"
+            if [[ "$VERIFIED" != true ]]; then
+              echo "::error::Fork HCU runner isolation is unconfirmed. See .github/HCU_RUNNERS.md"
+              exit 1
+            fi
+          fi
       - name: Check repository variables
         env:
           HARBOR_SITE: ${{ vars.HARBOR_SITE }}
@@ -54,12 +101,13 @@ jobs:
           - {torch: '2.11.0', triton: '3.6.0'}
     uses: ./.github/workflows/hcu-wheel.yml
     with:
+      source_sha: ${{ inputs.sha }}
       torch: ${{ matrix.torch }}
       triton: ${{ matrix.triton }}
 
   report:
-    needs: [approve, matrix]
-    if: always() && needs.approve.result != 'skipped'
+    needs: [dispatch, approve, matrix]
+    if: always() && (needs.dispatch.result == 'failure' || needs.approve.result != 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -69,10 +117,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          ref: ${{ github.sha }}
           sparse-checkout: ci_script
       - name: Summarize all four test jobs
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ needs.matrix.result }}
+          RESULT: ${{ needs.dispatch.result == 'failure' && 'dispatch failed' || needs.approve.result == 'failure' && 'preflight failed' || needs.matrix.result }}
         run: python3 ci_script/pr_report.py
