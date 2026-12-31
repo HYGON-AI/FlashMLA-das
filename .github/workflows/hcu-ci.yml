@@ -79,8 +79,17 @@ jobs:
             test "$GITHUB_RUN_ATTEMPT" = 1
             jq -e 'any(.labels[]; .name == "ready-hcu")' <<<"$pr"
             if [[ "$VERIFIED" != true ]]; then
-              echo "::error::Fork HCU runner isolation is unconfirmed. See .github/HCU_RUNNERS.md"
-              exit 1
+              # Only a writer reviewing their own personal fork may use the
+              # maintainer path. Derive the labeler from GitHub, not dispatch inputs.
+              owner=$(jq -er 'select(.head.repo.owner.type == "User" and .user.id == .head.repo.owner.id) | .user.login' <<<"$pr")
+              labeler=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" |
+                jq -er '[.[][] | select(.event == "labeled" and .label.name == "ready-hcu")] | last.actor.login')
+              if [[ "$owner" != "$labeler" ]]; then
+                echo "::error::Unverified pool requires the PR author to own the fork and apply ready-hcu."
+                exit 1
+              fi
+              gh api "repos/$GITHUB_REPOSITORY/collaborators/$owner/permission" \
+                --jq .permission | grep -Ex 'admin|write|maintain'
             fi
           fi
       - name: Check repository variables
