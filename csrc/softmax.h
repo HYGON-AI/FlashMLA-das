@@ -13,6 +13,28 @@ namespace flash {
 
 using namespace hute;
 
+template<bool Packed, typename Tensor>
+__device__ __forceinline__ void scale_accumulator_row(Tensor& values, int row, float scale) {
+#if defined(__gfx938__)
+    if constexpr (Packed && decltype(size<1>(values))::value % 2 == 0) {
+        using Pair = float __attribute__((ext_vector_type(2)));
+        const Pair factor = {scale, scale};
+        #pragma unroll
+        for (int col = 0; col < size<1>(values); col += 2) {
+            const Pair input = {values(row, col), values(row, col + 1)};
+            Pair result;
+            asm("v_pk_mul_f32 %0, %1, %2" : "=v"(result) : "v"(input), "v"(factor));
+            values(row, col) = result[0];
+            values(row, col + 1) = result[1];
+        }
+    } else
+#endif
+    {
+        #pragma unroll
+        for (int col = 0; col < size<1>(values); ++col) values(row, col) *= scale;
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template<bool zero_init=true, typename Engine0, typename Layout0, typename Engine1, typename Layout1, typename Operator>
@@ -282,7 +304,7 @@ struct Softmax {
         }        
     };
 
-    template<bool Is_dropout=false, bool Split=false, bool is_tp1 = false, typename Tensor0, typename Tensor1>
+    template<bool Is_dropout=false, bool Split=false, bool is_tp1 = false, bool PackedOutput=false, typename Tensor0, typename Tensor1>
     __forceinline__ __device__ TensorT normalize_softmax_lse(Tensor0 &acc_o, Tensor1& sRow_sum_reduce_buffer, float softmax_scale, float rp_dropout=1.0) {
         SumOp<float> sum_op;
         quad_allreduce_(row_sum, row_sum, sum_op);
@@ -307,13 +329,12 @@ struct Softmax {
             float inv_sum = (sum == 0.f || sum != sum) ? 1.f : 1.f / sum;
             lse(mi) = (sum == 0.f || sum != sum) ? (Split ? -INFINITY : INFINITY) : row_max(mi) * softmax_scale + __logf(sum);
             float scale = !Is_dropout ? inv_sum : inv_sum * rp_dropout;
-            #pragma unroll
-            for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) { acc_o_rowcol(mi, ni) *= scale; }
+            scale_accumulator_row<PackedOutput>(acc_o_rowcol, mi, scale);
         }
         return lse;
     };
 
-    template<bool Is_first, bool Check_inf=false, typename Tensor0, typename Tensor1, typename Tensor2>
+    template<bool Is_first, bool Check_inf=false, bool PackedOutput=false, typename Tensor0, typename Tensor1, typename Tensor2>
     __forceinline__ __device__ void softmax_rescale_o_prefill(Tensor0 &acc_s, Tensor1 &acc_o, Tensor2 &sRow_max_reduce_buffer, float softmax_scale_log2) {
         // Reshape acc_s from (MMA=4, MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, MMA_N))
         MaxOp<float> max_op;
@@ -349,8 +370,7 @@ struct Softmax {
                     //     printf("threadIdx.x  %.2f,  scores_scale = %.4f\n",row_sum(mi), scores_scale );
                     // }
                 row_sum(mi) *= scores_scale;
-                #pragma unroll
-                for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) { acc_o_rowcol(mi, ni) *= scores_scale; }
+                scale_accumulator_row<PackedOutput>(acc_o_rowcol, mi, scores_scale);
             }
 
             // if (blockIdx.x == 2)

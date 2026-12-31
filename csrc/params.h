@@ -4,7 +4,13 @@
 
 enum class ModelType {
     V32,
-    MODEL1
+    MODEL1,
+    // d_qk = 576 with the 64 RoPE dims quantized to e4m3, one fp32 scale per token
+    V32_ROPE_FP8,
+    // d_qk = 512 (MODEL1 family) with the same RoPE quantization: 448NoPE+64RoPE as e4m3 plus one fp32 RoPE scale
+    MODEL1_ROPE_FP8,
+    // Same as MODEL1_ROPE_FP8 but the RoPE scale uses MODEL1's own e8m0 encoding.
+    MODEL1_ROPE_E8M0,
 };
 
 struct alignas(32) DecodingSchedMeta {
@@ -61,7 +67,7 @@ struct DenseAttnDecodeParams { // TODO Change name to DenseAttnDecodeParams
 
     bool use_split_kv;
     int partition_block_nums;
-    bool is_gfx928;
+    bool is_gfx92x;
 };
 
 struct DenseAttnDecodeParams_fp8 : public DenseAttnDecodeParams {
@@ -115,6 +121,10 @@ struct SparseAttnDecodeParams {
     int use_fixed_split;
     int fixed_num_splits;
     int fixed_partition_size;
+    // Main kernel and KV addressing picked on the host (sparse_fp8::FixedKernel / Hs8Addr,
+    // fixed_split_policy.h); 0 = generic.
+    int fixed_kernel;
+    int fixed_kv_addr;
 };
 
 struct CombineParams {
@@ -161,6 +171,10 @@ struct GetDecodeSchedMetaParams {
     int num_sm_parts;
 
     cudaStream_t stream;
+
+    // Nonzero only for the gfx938 MODEL1 adaptive split policy.
+    int model1_scheduler_cus;
+    int model1_scheduler_head_tiles;
 };
 
 struct SparseAttnFwdParams {
@@ -198,6 +212,12 @@ struct SparseAttnFwdParams {
     int split_stride_lse_accum_split, split_stride_lse_accum_s_q;
     int split_stride_o_accum_split, split_stride_o_accum_s_q, split_stride_o_accum_h_q;
     bool split_decode_c_load;
+
+    // dsa_mls QK-FP8：连续 e4m3 副本与 per-tensor scale（设备指针）；默认 nullptr = 不用
+    uint8_t* q8 = nullptr;      // [s_q*h_q, d_qk]
+    uint8_t* k8 = nullptr;      // [s_kv, d_qk]
+    float* q_scale = nullptr;   // 标量：S_true = S_fp8 * q_scale * k_scale
+    float* k_scale = nullptr;
 };
 
 // We have some kernels that implement both prefill and decode modes in a single kernel (with different template instantiations). The following enum helps to distinguish the modes.

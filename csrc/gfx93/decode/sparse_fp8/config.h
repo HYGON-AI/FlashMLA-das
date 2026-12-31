@@ -10,6 +10,7 @@
 
 #include "defines.h"
 #include "params.h"
+#include "kv_format_rope_fp8.h"
 
 using namespace hute;
 
@@ -19,17 +20,56 @@ template<ModelType MODEL_TYPE, int NUM_HEADS, bool HAVE_TOPK_LENGTH>
 class KernelTemplate {
 public:
 
-    static_assert(NUM_HEADS == 64 || NUM_HEADS == 128 || NUM_HEADS == 16);
+    static_assert(NUM_HEADS == 64 || NUM_HEADS == 128 || NUM_HEADS == 32 || NUM_HEADS == 16);
     // todo only support tp8
     static constexpr int BLOCK_M = 16;
     static constexpr int NUM_M_BLOCKS = NUM_HEADS / BLOCK_M;
     static constexpr bool Is_causal = false;
-    static constexpr int HEAD_DIM_K = MODEL_TYPE == ModelType::V32 ? 576 : 512;
+
+    // Format classes. V32 family: 576 dims (512 NoPE + 64 RoPE).
+    static constexpr bool IS_V32_LIKE = MODEL_TYPE == ModelType::V32
+        || MODEL_TYPE == ModelType::V32_ROPE_FP8;
+    static constexpr bool IS_ROPE_FP8 = MODEL_TYPE == ModelType::V32_ROPE_FP8;
+
+    // MODEL1 family: 512 dims (448 NoPE + 64 RoPE); two variants also quantize RoPE.
+    static constexpr bool IS_MODEL1_ROPE_FP8 = MODEL_TYPE == ModelType::MODEL1_ROPE_FP8;
+    static constexpr bool IS_M1_E8M0 = MODEL_TYPE == ModelType::MODEL1_ROPE_E8M0;
+    static constexpr bool IS_M1_ROPE_QUANT = IS_MODEL1_ROPE_FP8 || IS_M1_E8M0;
+    static constexpr bool IS_MODEL1 = MODEL_TYPE == ModelType::MODEL1
+        || IS_MODEL1_ROPE_FP8 || IS_M1_E8M0;
+
+    static constexpr int HEAD_DIM_K = IS_V32_LIKE ? 576 : 512;
     static constexpr int HEAD_DIM_V = 512;
     static constexpr int HEAD_DIM_ROPE = 64;
     static constexpr int HEAD_DIM_NOPE = HEAD_DIM_K - HEAD_DIM_ROPE;
+    static_assert(!IS_ROPE_FP8 || rope_fp8::kNoPeBytes == HEAD_DIM_NOPE);
+    static_assert(!IS_M1_ROPE_QUANT || model1_rope_fp8::kNoPeBytes == HEAD_DIM_NOPE);
 
-    static constexpr int NUM_SCALES = MODEL_TYPE == ModelType::V32 ? 4 : 8;  // For MODEL1: 7 fp8_e4m3 + 1 padding
+    // V32: 4. V32_ROPE_FP8: 5 (4 NoPE + 1 RoPE). MODEL1 family: 8 (7 e8m0 NoPE + 1 RoPE slot).
+    static constexpr int NUM_SCALES = MODEL_TYPE == ModelType::V32 ? 4
+        : (IS_ROPE_FP8 ? rope_fp8::kLaneScales : 8);
+    static_assert(!IS_ROPE_FP8 || NUM_SCALES == rope_fp8::kLaneScales);
+
+    // Slot 7 is padding in MODEL1 and holds the RoPE scale in both quantized variants.
+    static constexpr int ROPE_SCALE_SLOT_M1 = model1_rope_fp8::kNoPeScales;
+    static_assert(!IS_M1_ROPE_QUANT || ROPE_SCALE_SLOT_M1 == model1_rope_e8m0::kRopeScaleOff);
+
+    static constexpr int M1_ROPE_OFF = IS_M1_E8M0 ? model1_rope_e8m0::kRopeOff
+                                                  : model1_rope_fp8::kRopeOff;
+    static_assert(!IS_M1_ROPE_QUANT || M1_ROPE_OFF == 448);
+
+    // Per-token strides. Pure format constants: is_extra only swaps the base pointer and
+    // the block stride, the in-page layout is the same for the main and the extra cache.
+    static constexpr int M1_DATA_STRIDE = IS_M1_ROPE_QUANT
+        ? model1_rope_fp8::kDataBytes
+        : (HEAD_DIM_NOPE + HEAD_DIM_ROPE * 2);
+    static constexpr int M1_SCALE_STRIDE = IS_M1_E8M0
+        ? model1_rope_e8m0::kScaleRowBytes
+        : (IS_MODEL1_ROPE_FP8 ? model1_rope_fp8::kScaleRowBytes : NUM_SCALES);
+    static_assert(!IS_M1_ROPE_QUANT || M1_DATA_STRIDE == 512);
+    static_assert(!IS_M1_ROPE_QUANT || NUM_SCALES == 8);
+    static_assert(!IS_MODEL1_ROPE_FP8 || M1_SCALE_STRIDE == 16);
+    static_assert(!IS_M1_E8M0 || M1_SCALE_STRIDE == 8);
 
     static constexpr int NUM_THREADS = 256;
     static constexpr int TOPK_BLOCK_SIZE = 64;
@@ -42,15 +82,23 @@ public:
 
     union Fp8_storage {
         __fp16x8_t data_128;
+        // V32_ROPE_FP8 / MODEL1_ROPE_FP8 / MODEL1_ROPE_E8M0：RoPE 的 16 个 e4m3（16 B，16-B 对齐）
+        // 按 16 B 向量装载后，再按 fp8 别名交给 dequant_fp8_to_bf16；与 data_128 同宽，
+        // 不改变 union/PfKV 的大小。
+        uint32x4_t data_128_raw;
         __hip_fp8x4_storage_t fp8_array[4];
     };
+    static_assert(sizeof(Fp8_storage) == sizeof(__fp16x8_t), "Fp8_storage must keep the 16 B vector width");
 
     union bf16_storage {
         uint32x4_t data_128;
         uint16_t data_array[8];
     };
 
-    // V32：一个 topk block 的 K/V 载荷（寄存器）
+    // 一个 topk block 的 K/V 载荷（寄存器）。
+    // rope1 只在 bf16 RoPE 的格式（V32 / MODEL1）使用；三种 RoPE 量化格式
+    //（V32_ROPE_FP8 / MODEL1_ROPE_FP8 / MODEL1_ROPE_E8M0）都走 rope0 的 16 B fp8 别名
+    //（不新增成员，V32/MODEL1 实例的 PfKV 布局与大小不变）。
     struct PfKV {
         Fp8_storage kA[4];      // k_idx 4..7 (dims 256..511)
         Fp8_storage kB[4];      // k_idx 0..3 (dims 0..255)
@@ -63,7 +111,8 @@ public:
         int start_block_idx, end_block_idx;
         bool is_no_split;
 
-        // The following fields are only valid for MODEL1
+        // The following fields are only valid for the MODEL1 family
+        // (MODEL1 / MODEL1_ROPE_FP8 / MODEL1_ROPE_E8M0)
         int topk_length, extra_topk_length, num_orig_kv_blocks;
     };
 

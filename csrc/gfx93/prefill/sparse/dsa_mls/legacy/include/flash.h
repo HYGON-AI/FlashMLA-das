@@ -435,10 +435,18 @@ struct Flash_fwd_mla_params_dsa {
     // not used params
     float *__restrict__ scales_q_ptr;
     float *__restrict__ scales_k_ptr;
+    // MSA 128 fp8: V / P scales. nullptr on every DSA and dense path.
+    float *__restrict__ scales_v_ptr;
+    float *__restrict__ scales_p_ptr;
     int *__restrict__ leftpad_k;
     int *__restrict__ tile_scheduler_metadata_ptr;
     int *__restrict__ num_splits_ptr;
     int num_sm_parts;
+
+    // dsa_mls QK-FP8：连续 e4m3 副本 q8[s_q*h_q][d]、k8[s_kv][d]；scale 经 scales_q_ptr/scales_k_ptr 传入
+    uint8_t *q8_ptr;
+    uint8_t *k8_ptr;
+    int fp8_flags;
 };
 
 struct Flash_fwd_mla_reduce_params {

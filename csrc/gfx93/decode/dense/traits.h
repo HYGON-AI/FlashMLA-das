@@ -30,7 +30,9 @@ struct Traits {
         (HEAD_DIM_K == 512) ? 1 : 3;
     static constexpr int K_BUFFER_SIZE_NON_MASK =
         (HEAD_DIM_K == 512) ? 0 : 2;
-    static constexpr int K0_LDS_LOOPS_GFX928 = NUM_K_TILES - 2;
+    // gfx928/92a: d576 16 LDS + 2 VGPR; d512 全部 16 块走 LDS（V 需要完整 16 块）
+    static constexpr int K0_LDS_LOOPS_GFX928 =
+        (HEAD_DIM_K == 512) ? NUM_K_TILES : (NUM_K_TILES - 2);
 
     static constexpr int SMEM_K_COLS = 16 * 32;
     // Union placeholder follows mask-path LDS depth (not non-mask), so smem_p offsets stay stable.

@@ -1,5 +1,6 @@
 #include "../phase1.h"
 #include "../phase1.cuh"
+#include "../phase1_gfx936_small.cuh"
 
 namespace gfx93::fwd {
 

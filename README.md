@@ -37,6 +37,9 @@ FlashMLA-das provides attention kernels adapted and optimized for Hygon HCU gfx9
 - Token-level sparse attention for the prefill stage
 - Token-level sparse attention for the decoding stage, with FP8 KV cache
 - DSA MLS sparse prefill and DSA BF16 sparse decoding on Hygon HCU gfx93
+- [MSA 128/128](MSA128.md) with page selection, index expansion and sparse attention
+
+See the [gfx936 BF16 sparse prefill notes](docs/gfx936_bf16_sparse_prefill.md) for dispatch conditions and validation.
 
 **Dense Attention Kernels**
 

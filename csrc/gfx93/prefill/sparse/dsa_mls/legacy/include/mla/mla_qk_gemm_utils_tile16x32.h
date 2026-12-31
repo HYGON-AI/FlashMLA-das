@@ -16,7 +16,7 @@ __forceinline__ __device__ void mla_prefetch_q_to_vgpr_tile16x32(
         int warp_id,
         int query_seqlen_stride,
         int max_seq_q_offset=-1) {
-#if defined(__gfx928__)
+#if defined(__gfx928__) || defined(__gfx92a__)
     constexpr int Q_LOAD_REQUESTS = (kBlockM * kBlockK >> 1/*16x32 tile*/) * M_MMAC_COUNT / (4 * 32 * WARP_NUM);
     constexpr int SEQUENCE_READ   = M_MMAC_COUNT;
     constexpr int READ_ONCE_LINES = 4;

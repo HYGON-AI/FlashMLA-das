@@ -1,5 +1,6 @@
 from typing import Optional, Tuple
 import dataclasses
+import functools
 import os
 
 import torch
@@ -12,6 +13,10 @@ except Exception:
     tl = None
 
 import flash_mla.cuda as flash_mla_cuda
+
+# MSA lives in its own module. Imported lazily-safe: this module keeps working
+# for DSA / dense shapes even if the MSA sources are stripped out.
+from flash_mla.msa_interface import msa128_kv_to_kernel_layout, _MSA_BLOCK_SIZE
 
 @dataclasses.dataclass
 class FlashMLASchedMeta:
@@ -64,30 +69,45 @@ def _is_dsa_debug_enabled() -> bool:
     return os.environ.get("FLASH_MLA_DSA_DEBUG", "").lower() in ["1", "true", "yes", "y", "on"]
 
 
-def _is_gfx936_tensor(t: torch.Tensor) -> bool:
+@functools.lru_cache(maxsize=None)
+def _device_arch_name(device_index: int) -> str:
+    props = torch.cuda.get_device_properties(device_index)
+    return str(getattr(props, "gcnArchName", "") or getattr(props, "gcn_arch_name", ""))
+
+
+@functools.lru_cache(maxsize=None)
+def _device_name(device_index: int) -> str:
+    return torch.cuda.get_device_name(device_index)
+
+
+def _is_gfx_tensor(t: torch.Tensor, arch: str) -> bool:
     if not t.is_cuda:
         return False
     try:
-        props = torch.cuda.get_device_properties(t.device)
-        arch = getattr(props, "gcnArchName", "") or getattr(props, "gcn_arch_name", "")
-        if "gfx936" in str(arch):
+        device_index = t.device.index
+        if device_index is None:
+            device_index = torch.cuda.current_device()
+        if arch in _device_arch_name(device_index):
             return True
-        return "gfx936" in torch.cuda.get_device_name(t.device)
+        return arch in _device_name(device_index)
     except Exception:
         return False
+
+
+def _is_gfx936_tensor(t: torch.Tensor) -> bool:
+    return _is_gfx_tensor(t, "gfx936")
 
 
 def _is_gfx938_tensor(t: torch.Tensor) -> bool:
-    if not t.is_cuda:
-        return False
-    try:
-        props = torch.cuda.get_device_properties(t.device)
-        arch = getattr(props, "gcnArchName", "") or getattr(props, "gcn_arch_name", "")
-        if "gfx938" in str(arch):
-            return True
-        return "gfx938" in torch.cuda.get_device_name(t.device)
-    except Exception:
-        return False
+    return _is_gfx_tensor(t, "gfx938")
+
+
+def _is_gfx928_tensor(t: torch.Tensor) -> bool:
+    return _is_gfx_tensor(t, "gfx928")
+
+
+def _is_gfx92a_tensor(t: torch.Tensor) -> bool:
+    return _is_gfx_tensor(t, "gfx92a")
 
 
 if triton is not None:
@@ -184,6 +204,55 @@ def _safe_sort_sparse_indices_inplace(indices: torch.Tensor, s_kv: int) -> torch
     return indices
 
 
+def _dsa_qk_fp8_enabled() -> bool:
+    return (
+        os.environ.get("FLASH_MLA_DSA_FP8_QK") == "1"
+        and os.environ.get("FLASH_MLA_DISABLE_DSA_MLS_PREFILL") is None
+    )
+
+
+def _dsa_qk_fp8_shape_ok(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    d_v: int,
+) -> bool:
+    if q.ndim != 3 or kv.ndim != 3 or indices.ndim != 3:
+        return False
+    if q.shape[-1] != 576 or q.shape[1] not in (64, 128) or d_v != 512:
+        return False
+    if kv.shape[-1] != 576 or kv.shape[1] != 1:
+        return False
+    if indices.shape[-1] != 2048:
+        return False
+    s_q, s_kv, h_q = int(q.shape[0]), int(kv.shape[0]), int(q.shape[1])
+    if s_q <= 0 or s_kv < 24576:
+        return False
+    if indices.shape[0] != s_q or indices.shape[1] != 1:
+        return False
+    if q.stride(2) != 1 or kv.stride(2) != 1 or indices.stride(2) != 1:
+        return False
+    if q.stride(0) <= 0 or q.stride(1) < 576 or q.stride(0) < h_q * q.stride(1):
+        return False
+    if kv.stride(0) < 576 or kv.stride(0) % 8 != 0 or kv.stride(1) <= 0:
+        return False
+    if indices.stride(0) < 2048 or indices.stride(0) % 4 != 0:
+        return False
+    if indices.stride(1) <= 0 or indices.stride(1) % 4 != 0:
+        return False
+    int32_max = 2**31 - 1
+    addr_margin = 16
+    if s_q * h_q > int32_max - 63:
+        return False
+    if (s_kv - 1) * 144 > int32_max - addr_margin:
+        return False
+    if (s_kv - 1) * kv.stride(0) * 2 > int32_max - addr_margin:
+        return False
+    if s_q * indices.stride(0) > int32_max:
+        return False
+    return True
+
+
 def _should_sort_d576_sparse_prefill(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -205,6 +274,24 @@ def _should_sort_d576_sparse_prefill(
     )
 
 
+def _should_use_resident_mls_prefill(q, kv, indices, d_v, attn_sink, topk_length) -> bool:
+    return (
+        q.ndim == 3 and q.shape[0] > 0 and tuple(q.shape[1:]) == (64, 576)
+        and kv.ndim == 3 and kv.shape[0] > 0 and tuple(kv.shape[1:]) == (1, 576)
+        and tuple(indices.shape) == (q.shape[0], 1, 2048)
+        and q.dtype == kv.dtype == torch.bfloat16
+        and indices.dtype == torch.int32
+        and q.stride(-1) == kv.stride(-1) == indices.stride(-1) == 1
+        and q.stride(0) > 0 and q.stride(1) > 0 and indices.stride(0) > 0
+        # The indexed buffer descriptor has a 14-bit byte stride.
+        and 0 < kv.stride(0) < 8192
+        and d_v == 512 and topk_length is None
+        and os.environ.get("FLASH_MLA_ENABLE_MLS_RESIDENT_PREFILL", "1") == "1"
+        and os.environ.get("FLASH_MLA_DISABLE_DSA_MLS_PREFILL") is None
+        and _is_gfx938_tensor(q)
+    )
+
+
 def _should_use_full_topk_length_for_d576_sparse_prefill(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -214,14 +301,14 @@ def _should_use_full_topk_length_for_d576_sparse_prefill(
     topk_length: Optional[torch.Tensor],
 ) -> bool:
     return (
-        _is_gfx938_tensor(q)
-        and q.shape[-1] == 576
+        q.shape[-1] == 576
         and q.shape[1] in [64, 128]
         and d_v == 512
         and indices.shape[-1] == 2048
         and kv.shape[0] >= 65536
         and topk_length is None
         and attn_sink is None
+        and _is_gfx938_tensor(q)
     )
 
 
@@ -307,7 +394,16 @@ def flash_mla_with_kvcache(
     extra_k_cache: Optional[torch.Tensor] = None,
     extra_indices_in_kvcache: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
-    extra_topk_length: Optional[torch.Tensor] = None
+    extra_topk_length: Optional[torch.Tensor] = None,
+    v_cache: Optional[torch.Tensor] = None,
+    q_scale: Optional[torch.Tensor] = None,
+    k_scale: Optional[torch.Tensor] = None,
+    v_scale: Optional[torch.Tensor] = None,
+    p_scale: Optional[torch.Tensor] = None,
+    # MSA-only. Removed from Stage3; kept so an MSA-era caller gets a clear error.
+    kv_block_indexes: Optional[torch.Tensor] = None,
+    block_size: int = _MSA_BLOCK_SIZE,
+    qo_offset=None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Arguments:
@@ -337,12 +433,61 @@ def flash_mla_with_kvcache(
             - First 512 bytes: The "quantized NoPE" part, containing 512 float8_e4m3 values.
             - Next 16 bytes: Scale factors, containing 4 float32 values. The first float32 is the scale for the first 128 float8_e4m3 values, the second for the next 128, and so on.
             - Last 128 bytes: The "RoPE" part, containing 64 bfloat16 values. This part is not quantized for accuracy.
+        A second FP8+sparse layout (ModelType::V32_ROPE_FP8)
+        additionally quantizes the RoPE part. Its token row is 608 Bytes; the C++ entry point
+        selects it from the row width (k_cache.shape[-1]), so no extra Python argument is needed:
+            - First 512 bytes: quantized NoPE, identical to the 656-byte layout.
+            - Next 16 bytes: 4 float32 NoPE scale factors, identical to the 656-byte layout.
+            - Next 64 bytes: the "RoPE" part, containing 64 float8_e4m3 values. The caller must
+              apply RoPE (cos/sin) before quantizing, exactly as for the bf16 layout.
+            - Next 4 bytes: one float32 RoPE scale factor covering all 64 RoPE dims of the token
+              (channel/block-wise, as for the NoPE part). Dequantization is a plain multiply by
+              this scale -- the scale is an arbitrary float, not an e8m0 power of two.
+            - Last 12 bytes: zero padding.
+        The 608-byte layout saves ~7.3% KV read bandwidth vs. the 656-byte layout at the cost of
+        RoPE precision. tests/quant.py has the host-side quantizer / dequantizer for both layouts.
+
+        For 512-dim (MODEL1) models the same RoPE quantization gives a 528-byte row
+        (ModelType::MODEL1_ROPE_FP8), also selected from the row width. It keeps MODEL1's
+        block-major layout: per page block, all token data first (448 NoPE + 64 RoPE, all
+        float8_e4m3), then all token scale rows of 16 bytes each:
+            - [0, 7): 7 e8m0 NoPE scales (unchanged from the 584-byte MODEL1 layout)
+            - [7]: padding
+            - [8, 12): one float32 RoPE scale covering all 64 RoPE dims of the token
+            - [12, 16): padding
+        It cuts ~9.6% KV read bandwidth vs. the 584-byte MODEL1 layout and supports the same
+        extra (secondary) KV cache as MODEL1.
+
+        A variant encodes that RoPE scale as e8m0 instead of float32
+        (ModelType::MODEL1_ROPE_E8M0), which shrinks the scale row to 8 bytes and the token row
+        to 520 bytes (~10.9% less KV read bandwidth than MODEL1). Its scale row is
+        [0, 7) 7 e8m0 NoPE scales | [7] 1 e8m0 RoPE scale. The e8m0 scale rounds up to a power
+        of two, so it is slightly coarser than the 528-byte fp32 variant; it exists for the
+        V4.1-aligned route and for A/B comparisons.
 
     Return:
         out: (batch_size, seq_len_q, num_heads_q, head_dim_v).
         softmax_lse: (batch_size, num_heads_q, seq_len_q), torch.float32.
     """
     sched_meta = tile_scheduler_metadata
+    is_msa128 = q.shape[-1] == 128 and head_dim_v == 128
+    if kv_block_indexes is not None:
+        raise ValueError(
+            "flash_mla_with_kvcache: kv_block_indexes is not a Stage3 input. "
+            "Call msa128_expand_block_indexes(...) and pass indices=."
+        )
+    if qo_offset is not None:
+        raise ValueError(
+            "flash_mla_with_kvcache: qo_offset belongs to msa128_expand_block_indexes, "
+            "not Stage3"
+        )
+    # MSA: MiniMax lays paged KV out as [pages, h_kv, page_len, d]; the kernel
+    # wants [pages, page_len, h_kv, d]. DSA caches are already in kernel layout.
+    if is_msa128:
+        if k_cache.ndim == 4:
+            k_cache = msa128_kv_to_kernel_layout(k_cache, page_size=block_size, decode=True)
+        if v_cache is not None and v_cache.ndim == 4:
+            v_cache = msa128_kv_to_kernel_layout(v_cache, page_size=block_size, decode=True)
     indices_in_kvcache = indices
     assert isinstance(sched_meta, FlashMLASchedMeta), "tile_scheduler_metadata must be of type FlashMLASchedMeta"
 
@@ -404,7 +549,15 @@ def flash_mla_with_kvcache(
             if extra_k_cache is not None:
                 assert extra_k_cache.dtype == torch.bfloat16, "BF16 sparse attention requires extra_k_cache dtype to be torch.bfloat16 when is_fp8_kvcache is False"
         else:
-            assert num_splits is None, "num_splits override is only supported by BF16 sparse decode"
+            # MSA 128 fp8 decode takes an explicit split count; DSA fp8 does not.
+            is_msa128_fp8 = q.shape[-1] == 128 and head_dim_v == 128
+            if is_msa128_fp8:
+                if num_splits is not None:
+                    assert num_splits.numel() == 1 and int(num_splits.item()) in (1, 2, 4, 8, 16), (
+                        "MSA128 FP8 decode only supports num_splits in {1,2,4,8,16}"
+                    )
+            else:
+                assert num_splits is None, "num_splits override is only supported by BF16 sparse decode"
         decode_num_splits = num_splits if num_splits is not None else sched_meta.num_splits
         _print_sparse_decode_debug(
             q, k_cache, indices_in_kvcache, head_dim_v, is_fp8_kvcache,
@@ -415,7 +568,8 @@ def flash_mla_with_kvcache(
             q, k_cache, indices_in_kvcache, topk_length, attn_sink,
             sched_meta.tile_scheduler_metadata, decode_num_splits,
             extra_k_cache, extra_indices_in_kvcache, extra_topk_length,
-            head_dim_v, softmax_scale
+            head_dim_v, softmax_scale, v_cache,
+            q_scale, k_scale, v_scale, p_scale
         )
     else:
         # Dense attention
@@ -441,6 +595,24 @@ def flash_mla_sparse_fwd(
     d_v: int = 512,
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
+    v: Optional[torch.Tensor] = None,
+    *,
+    q_scale: Optional[torch.Tensor] = None,
+    k_scale: Optional[torch.Tensor] = None,
+    v_scale: Optional[torch.Tensor] = None,
+    p_scale: Optional[torch.Tensor] = None,
+    # MSA-only. These belong to msa128_expand_block_indexes, not to Stage3; they
+    # are accepted so a framework call written against the MSA API gets a clear
+    # error instead of a TypeError.
+    kv_block_indexes: Optional[torch.Tensor] = None,
+    block_size: int = _MSA_BLOCK_SIZE,
+    causal: bool = False,
+    qo_offset=None,
+    seqused_k=None,
+    page_table: Optional[torch.Tensor] = None,
+    kv_indices: Optional[torch.Tensor] = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Sparse attention prefill kernel
@@ -465,32 +637,72 @@ def flash_mla_sparse_fwd(
         - max_logits:  [s_q, h_q], float
         - lse: [s_q, h_q], float, log-sum-exp of attention scores
     """
+    if kv_block_indexes is not None:
+        raise ValueError(
+            "flash_mla_sparse_fwd: kv_block_indexes is not a Stage3 input. "
+            "Call msa128_expand_block_indexes(...) and pass indices=."
+        )
+    glue = []
+    if causal:
+        glue.append("causal")
+    if qo_offset is not None:
+        glue.append("qo_offset")
+    if seqused_k is not None:
+        glue.append("seqused_k")
+    if page_table is not None:
+        glue.append("page_table")
+    if kv_indices is not None:
+        glue.append("kv_indices")
+    if cu_seqlens_q is not None:
+        glue.append("cu_seqlens_q")
+    if cu_seqlens_k is not None:
+        glue.append("cu_seqlens_k")
+    if glue:
+        raise ValueError(
+            "flash_mla_sparse_fwd: "
+            + ", ".join(glue)
+            + " belong to msa128_expand_block_indexes, not Stage3"
+        )
     _print_sparse_prefill_debug(q, kv, indices, sm_scale, d_v, attn_sink, topk_length)
-    is_gfx936 = _is_gfx936_tensor(q)
-    skip_sort_for_small_d576_gfx936 = (
-        is_gfx936
+
+    # MSA 128/128: paged KV is permuted to the kernel layout, then the DSA path
+    # below runs unchanged. Everything else (d_qk 512/576, dense) skips this.
+    is_msa128 = q.shape[-1] == 128 and d_v == 128
+    if is_msa128 and kv.ndim == 4:
+        kv = msa128_kv_to_kernel_layout(kv, page_size=block_size, decode=False)
+        if v is not None and v.ndim == 4:
+            v = msa128_kv_to_kernel_layout(v, page_size=block_size, decode=False)
+
+    is_gfx92x = _is_gfx936_tensor(q) or _is_gfx92a_tensor(q) or _is_gfx928_tensor(q)
+    skip_sort_for_small_d576 = (
+        is_gfx92x
         and q.shape[-1] == 576
         and q.shape[0] <= 128
     )
+    use_resident_mls = _should_use_resident_mls_prefill(
+        q, kv, indices, d_v, attn_sink, topk_length)
     if (
-        _should_use_full_topk_length_for_d576_sparse_prefill(q, kv, indices, d_v, attn_sink, topk_length)
+        not use_resident_mls
+        and _should_use_full_topk_length_for_d576_sparse_prefill(q, kv, indices, d_v, attn_sink, topk_length)
+        and not (_dsa_qk_fp8_enabled() and _dsa_qk_fp8_shape_ok(q, kv, indices, d_v))
     ):
         topk_length = torch.full((q.shape[0],), indices.shape[-1], dtype=torch.int32, device=indices.device)
     elif (
-        not skip_sort_for_small_d576_gfx936
+        not use_resident_mls and not skip_sort_for_small_d576
         and _should_sort_d576_sparse_prefill(q, kv, indices, d_v, attn_sink, topk_length)
     ):
         indices = _safe_sort_sparse_indices_inplace(indices, kv.shape[0])
     elif (
-        not skip_sort_for_small_d576_gfx936
+        not skip_sort_for_small_d576
         and topk_length is None
         and attn_sink is None
-        and is_gfx936
+        and is_gfx92x
         and kv.shape[0] > indices.shape[-1]
     ):
         indices = _safe_sort_sparse_indices_inplace(indices, kv.shape[0])
     results = flash_mla_cuda.sparse_prefill_fwd(
-        q, kv, indices, sm_scale, d_v, attn_sink, topk_length
+        q, kv, indices, sm_scale, d_v, attn_sink, topk_length, v,
+        q_scale, k_scale, v_scale, p_scale
     )
     return results
 

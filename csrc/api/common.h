@@ -51,6 +51,14 @@ struct Arch {
         return archName.substr(0, archName.find(':')) == "gfx928";
     }
 
+    bool is_gfx92a() const {
+        return archName.substr(0, archName.find(':')) == "gfx92a";
+    }
+
+    bool is_gfx92x() const {
+        return is_gfx928() || is_gfx92a();
+    }
+
     bool is_gfx93x() const {
         return is_gfx936() || is_gfx938();
     }
@@ -71,6 +79,9 @@ inline int int64_stride_to_int(int64_t orig_stride) {
             return __VA_ARGS__(); \
         } else if (NUM_HEADS == 64) { \
             static constexpr int CONSTEXPR_NAME = 64; \
+            return __VA_ARGS__(); \
+        } else if (NUM_HEADS == 32) { \
+            static constexpr int CONSTEXPR_NAME = 32; \
             return __VA_ARGS__(); \
         } else if (NUM_HEADS <= 16) { \
             static constexpr int CONSTEXPR_NAME = 16; \
@@ -111,6 +122,15 @@ inline int int64_stride_to_int(int64_t orig_stride) {
         return __VA_ARGS__(); \
     } else if (MODEL_TYPE == ModelType::MODEL1) { \
         static constexpr ModelType CONSTEXPR_NAME = ModelType::MODEL1; \
+        return __VA_ARGS__(); \
+    } else if (MODEL_TYPE == ModelType::V32_ROPE_FP8) { \
+        static constexpr ModelType CONSTEXPR_NAME = ModelType::V32_ROPE_FP8; \
+        return __VA_ARGS__(); \
+    } else if (MODEL_TYPE == ModelType::MODEL1_ROPE_FP8) { \
+        static constexpr ModelType CONSTEXPR_NAME = ModelType::MODEL1_ROPE_FP8; \
+        return __VA_ARGS__(); \
+    } else if (MODEL_TYPE == ModelType::MODEL1_ROPE_E8M0) { \
+        static constexpr ModelType CONSTEXPR_NAME = ModelType::MODEL1_ROPE_E8M0; \
         return __VA_ARGS__(); \
     } else { \
         TORCH_CHECK(false, "Unsupported model type: ", (int)MODEL_TYPE); \

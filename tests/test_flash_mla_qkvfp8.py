@@ -13,24 +13,59 @@ torch.set_printoptions(precision=4, profile="default", sci_mode=False)
 
 def scaled_dot_product_attention(query, key, value, h_q, h_kv, is_causal=False, k_scale=1.0):
     query = query.float()
-    key = key.float() * k_scale
-    value = value.float() * k_scale
-    key = key.repeat_interleave(h_q // h_kv, dim=0)
-    value = value.repeat_interleave(h_q // h_kv, dim=0)
-    tmp =  query @ key.transpose(-2, -1)
-    # print("tmp s ", tmp[0, :4, :10])
-    attn_weight = query @ key.transpose(-2, -1) / math.sqrt(query.size(-1))
+    heads_per_kv = h_q // h_kv
+    s_q, d = query.shape[-2:]
+    s_k, dv = value.shape[-2:]
+    out = torch.empty((h_q, s_q, dv), dtype=torch.float32, device=query.device)
+    lse = torch.empty((h_q, s_q), dtype=torch.float32, device=query.device)
+    causal_mask = None
     if is_causal:
-        s_q = query.shape[-2]
-        s_k = key.shape[-2]
-        attn_bias = torch.zeros(s_q, s_k, dtype=query.dtype)
-        temp_mask = torch.ones(s_q, s_k, dtype=torch.bool).tril(diagonal=s_k - s_q)
-        attn_bias.masked_fill_(temp_mask.logical_not(), float("-inf"))
-        attn_bias.to(query.dtype)
-        attn_weight += attn_bias
-    lse = attn_weight.logsumexp(dim=-1)
-    attn_weight = torch.softmax(attn_weight, dim=-1, dtype=torch.float32)
-    return attn_weight @ value, lse
+        q_positions = torch.arange(s_q, device=query.device)[:, None]
+        k_positions = torch.arange(s_k, device=query.device)[None, :]
+        causal_mask = k_positions > q_positions + s_k - s_q
+    # Share each KV head across small query-head groups without materializing
+    # the repeated FP32 K/V tensors (about 59 GiB in the reported failing case).
+    for kv_head in range(h_kv):
+        key_head = key[kv_head].float() * k_scale
+        value_head = value[kv_head].float() * k_scale
+        first = kv_head * heads_per_kv
+        stop = first + heads_per_kv
+        for start in range(first, stop, 16):
+            end = min(start + 16, stop)
+            scores = query[start:end].reshape(-1, d) @ key_head.transpose(0, 1)
+            scores = scores.view(end - start, s_q, s_k)
+            scores /= math.sqrt(d)
+            if causal_mask is not None:
+                scores.masked_fill_(causal_mask, float("-inf"))
+            lse[start:end] = scores.logsumexp(dim=-1)
+            weights = scores.softmax(dim=-1)
+            out[start:end] = (weights.reshape(-1, s_k) @ value_head).view(end - start, s_q, dv)
+    return out, lse
+
+
+def reference_mla(q, blocked_k, cache_seqlens, max_seqlen_pad, dv, causal,
+                  init_dtype, descale_q=None, descale_k=None):
+    b, s_q, h_q, d = q.shape
+    h_kv = blocked_k.shape[2]
+    q_ref = (q.float() * descale_q).to(init_dtype) if descale_q is not None else q
+    cache = blocked_k.view(-1, h_kv, d)
+    out = torch.empty((b, s_q, h_q, dv), dtype=torch.float32, device=q.device)
+    lse = torch.empty((b, h_q, s_q), dtype=torch.float32, device=q.device)
+    for i in range(b):
+        begin = i * max_seqlen_pad
+        end = begin + int(cache_seqlens[i].item())
+        # Decode only the valid portion of this sequence. V is a prefix of K,
+        # so both use the same dequantized and rounded storage.
+        key = cache[begin:end]
+        if descale_k is not None:
+            key = (key.float() * descale_k).to(init_dtype)
+        value = key[..., :dv]
+        o_i, lse_i = scaled_dot_product_attention(
+            q_ref[i].transpose(0, 1), key.transpose(0, 1), value.transpose(0, 1),
+            h_q, h_kv, is_causal=causal)
+        out[i] = o_i.transpose(0, 1)
+        lse[i] = lse_i
+    return out, lse
 
 
 def cal_diff(x: torch.Tensor, y: torch.Tensor, name: str, use_fp8: bool=False) -> None:
@@ -67,7 +102,6 @@ def test_flash_mla(b, s_q, mean_sk, h_q, h_kv, d, dv, causal, varlen, is_prof=Fa
     max_seqlen_pad = triton.cdiv(max_seqlen, 256) * 256
     print(f"{total_seqlens=}, {mean_seqlens=}, {max_seqlen=}, {max_seqlen_pad=}")
 
-    q = torch.ones(b, s_q, h_q, d)
     q = torch.randn(b, s_q, h_q, d)
     # for i in range(576):
     #     q[:, :, :, i] = i
@@ -78,7 +112,6 @@ def test_flash_mla(b, s_q, mean_sk, h_q, h_kv, d, dv, causal, varlen, is_prof=Fa
     block_table = torch.arange(
         b * max_seqlen_pad // block_size, dtype=torch.int32
     ).view(b, max_seqlen_pad // block_size)
-    blocked_k = torch.ones(block_table.numel(), block_size, h_kv, d)
     blocked_k = torch.randn(block_table.numel(), block_size, h_kv, d)
     # blocked_k[:, :, :, 32:] = 0.0
     # blocked_k[:, 32:, :, :] = 0
@@ -134,30 +167,11 @@ def test_flash_mla(b, s_q, mean_sk, h_q, h_kv, d, dv, causal, varlen, is_prof=Fa
             descale_k=descale_k,
         )
 
-    def ref_mla():
-        q_ = (q.to(torch.float) * descale_q).to(init_dtype) if use_fp8 else q
-        blocked_k_ = (blocked_k.to(torch.float) * descale_k).to(init_dtype) if use_fp8 else blocked_k
-        blocked_v_ = (blocked_v.to(torch.float) * descale_k).to(init_dtype) if use_fp8 else blocked_v
-        out = torch.empty(b, s_q, h_q, dv, dtype=torch.float32)
-        lse = torch.empty(b, h_q, s_q, dtype=torch.float32)
-        for i in range(b):
-            begin = i * max_seqlen_pad
-            end = begin + cache_seqlens[i]
-            O, LSE = scaled_dot_product_attention(
-                q_[i].transpose(0, 1),
-                blocked_k_.view(-1, h_kv, d)[begin:end].transpose(0, 1),
-                blocked_v_.view(-1, h_kv, dv)[begin:end].transpose(0, 1),
-                h_q=h_q,
-                h_kv=h_kv,
-                is_causal=causal,
-            )
-            out[i] = O.transpose(0, 1)
-            lse[i] = LSE
-        return out, lse
-
     out_flash, lse_flash = flash_mla()
     
-    out_torch, lse_torch = ref_mla()
+    out_torch, lse_torch = reference_mla(
+        q, blocked_k, cache_seqlens, max_seqlen_pad, dv, causal,
+        init_dtype, descale_q, descale_k)
     # print(" ", out_flash.shape, lse_flash.shape, q.shape)
     # print("out max_diff ", (out_flash - out_torch).abs().max())
     # print("lse max_diff ", (lse_flash - lse_torch).abs().max())

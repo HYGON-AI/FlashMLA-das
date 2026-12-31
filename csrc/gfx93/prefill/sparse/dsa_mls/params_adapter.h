@@ -3,26 +3,107 @@
 
 #pragma once
 
+#include <cstdint>
 #include <cstring>
+#include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
+#include <cmath>
+#include <limits>
+
+#include <hip/hip_runtime_api.h>
 
 #include "../../../../params.h"
 #include "legacy/include/flash.h"
 
 namespace gfx93::fwd::dsa_mls::detail {
 
+static inline bool can_run_resident512_prefill(const SparseAttnFwdParams& p) {
+    return p.d_qk == 512 && p.d_v == 512 && p.h_q == 64 && p.h_kv == 1 &&
+        p.topk > 0 && p.topk % 64 == 0 && p.s_q > 0 &&
+        p.s_q <= std::numeric_limits<int>::max() / 64 && p.s_kv > 0 &&
+        p.sm_scale > 0.0f && std::isfinite(p.sm_scale) && std::isfinite(p.sm_scale_div_log2) &&
+        p.stride_q_h_q > 0 && p.stride_q_h_q % 8 == 0 &&
+        p.stride_q_s_q > 0 && p.stride_q_s_q % 8 == 0 &&
+        p.stride_kv_s_kv > 0 && p.stride_kv_s_kv < 8192 && p.stride_kv_s_kv % 8 == 0 &&
+        p.stride_indices_s_q > 0 &&
+        reinterpret_cast<uintptr_t>(p.q) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(p.kv) % 16 == 0;
+}
+
+static inline bool can_run_resident576_prefill(const SparseAttnFwdParams& params) {
+    const char* resident = std::getenv("FLASH_MLA_ENABLE_MLS_RESIDENT_PREFILL");
+    if ((resident == nullptr || std::strcmp(resident, "1") == 0) &&
+        params.d_qk == 576 && params.d_v == 512 && params.h_q == 64 && params.h_kv == 1 &&
+        params.topk == 2048 && params.topk_length == nullptr &&
+        params.q8 == nullptr && params.k8 == nullptr &&
+        params.s_q > 0 && params.s_kv > 0 &&
+        params.stride_q_h_q > 0 && params.stride_q_s_q > 0 &&
+        params.stride_kv_s_kv > 0 && params.stride_kv_s_kv < 8192 &&
+        params.stride_indices_s_q > 0) {
+        int device;
+        hipDeviceProp_t properties;
+        return hipGetDevice(&device) == hipSuccess &&
+            hipGetDeviceProperties(&properties, device) == hipSuccess &&
+            std::strncmp(properties.gcnArchName, "gfx938", 6) == 0;
+    }
+    return false;
+}
+
 static inline bool can_run(const SparseAttnFwdParams& params) {
+    if (params.d_qk == 512 && params.d_v == 512 && params.h_q == 64 &&
+        params.h_kv == 1 && params.topk > 0 && params.topk % 64 == 0) {
+        return can_run_resident512_prefill(params);
+    }
+    if (can_run_resident512_prefill(params)) return true;
     if (params.d_v != 512) return false;
     if (params.d_qk != 512 && params.d_qk != 576) return false;
     if (params.h_kv != 1) return false;
     if (params.h_q != 64 && params.h_q != 128) return false;
     if (!(params.topk <= 1024 || params.topk == 2048)) return false;
-    if (params.topk == 2048 && (params.attn_sink != nullptr || params.topk_length != nullptr)) return false;
+    if ((params.q8 != nullptr) != (params.k8 != nullptr)) return false;
+    if (params.q8 != nullptr && (params.q_scale == nullptr || params.k_scale == nullptr)) return false;
+    if (params.topk == 2048) {
+        if (params.topk_length != nullptr) return false;
+        const bool qk_ready = params.q8 != nullptr && params.k8 != nullptr &&
+                              params.q_scale != nullptr && params.k_scale != nullptr &&
+                              params.d_qk == 576 && params.s_kv >= 24576;
+        if (params.attn_sink != nullptr && !qk_ready && !can_run_resident576_prefill(params)) return false;
+    }
+    return true;
+}
+
+static inline bool can_run_qk_fp8(const SparseAttnFwdParams& params) {
+    if (params.d_qk != 576 || params.d_v != 512) return false;
+    if (params.h_kv != 1) return false;
+    if (params.h_q != 64 && params.h_q != 128) return false;
+    if (params.topk != 2048 || params.topk_length != nullptr) return false;
+    if (params.s_q <= 0 || params.s_kv < 24576) return false;
+    if (params.stride_q_s_q <= 0 || params.stride_q_h_q <= 0) return false;
+    if (params.stride_kv_s_kv <= 0 || params.stride_kv_h_kv <= 0) return false;
+    if (params.stride_indices_s_q <= 0 || params.stride_indices_h_kv <= 0) return false;
+    if (params.stride_q_h_q < params.d_qk) return false;
+    if ((int64_t)params.stride_q_s_q < (int64_t)params.h_q * params.stride_q_h_q) return false;
+    if (params.stride_kv_s_kv < params.d_qk) return false;
+    if (params.stride_kv_s_kv % 8 != 0) return false;
+    if (params.stride_indices_s_q < params.topk) return false;
+    if (params.stride_indices_s_q % 4 != 0) return false;
+    if (params.stride_indices_h_kv % 4 != 0) return false;
+    constexpr int64_t kIntMax = 2147483647;
+    constexpr int64_t kAddrMargin = 16;
+    const int64_t seqlen_q = (int64_t)params.s_q * params.h_q;
+    if (seqlen_q > kIntMax - 63) return false;
+    if ((int64_t)(params.s_kv - 1) * (params.d_qk / 4) > kIntMax - kAddrMargin) return false;
+    if ((int64_t)(params.s_kv - 1) * params.stride_kv_s_kv * 2 > kIntMax - kAddrMargin) return false;
+    if ((int64_t)params.s_q * params.stride_indices_s_q > kIntMax) return false;
     return true;
 }
 
 static inline bool should_run(const SparseAttnFwdParams& params) {
     if (!can_run(params)) return false;
+    if (can_run_resident512_prefill(params)) return true;
+
+    if (can_run_resident576_prefill(params)) return true;
 
     if (params.d_qk == 512 && params.h_q == 64 && params.topk == 512 &&
         params.s_kv >= 28672) {
@@ -46,7 +127,9 @@ static inline Flash_fwd_mla_params_dsa make_kernel_params(const SparseAttnFwdPar
     if (!can_run(src)) {
         throw std::runtime_error(
             "DSA MLS sparse prefill only supports d_qk=512/576, d_v=512, "
-            "h_kv=1, h_q=64/128, topk<=1024 or topk=2048 without attn_sink/topk_length");
+            "h_kv=1, h_q=64/128, topk<=1024, or topk=2048 without topk_length "
+            "(topk=2048 with attn_sink requires gfx938 D576 H64 resident or QK-FP8 buffers); "
+            "gfx938 D512 H64 resident prefill additionally supports positive multiples of 64");
     }
 
     Flash_fwd_mla_params_dsa dst;
@@ -118,6 +201,14 @@ static inline Flash_fwd_mla_params_dsa make_kernel_params(const SparseAttnFwdPar
     dst.splitkv_use_fp32_as_accum = false;
     dst.num_splits = 0;
     dst.partition_size = src.topk;
+
+    // QK-FP8（q8/k8 为空则走原 bf16 路径）
+    dst.q8_ptr = src.q8;
+    dst.k8_ptr = src.k8;
+    dst.scales_q_ptr = src.q_scale;
+    dst.scales_k_ptr = src.k_scale;
+    dst.fp8_flags = 1;
+    if (const char* v = std::getenv("FLASH_MLA_DSA_FP8_FLAGS")) dst.fp8_flags = std::atoi(v);
 
     return dst;
 }

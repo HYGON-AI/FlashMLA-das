@@ -202,6 +202,10 @@ def main(torch_dtype, is_prof=False):
         seen_configs.add(config)
         test_flash_mla(b, s_q, s, h_q, h_kv, d, dv, causal, varlen, is_prof)
 
+    # Jira 1018：h_q大于16时精度失败
+    run_once(9, 1, 3591, 52, h_kv, d, dv, causal, False)
+    run_once(9, 1, 49928, 43, h_kv, d, dv, causal, True)
+
     for b in [3, 6, 9, 12, 15, 18, 21, 24]:
         for s in [111, 112, 123, 1234, 432, 4325, 4000, 8192, 11111]:
             for h_q in [16]:

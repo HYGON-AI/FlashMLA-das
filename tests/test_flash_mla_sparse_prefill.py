@@ -90,6 +90,8 @@ def run_test(p: TestParam) -> bool:
         bench_result = kk.bench_kineto(run_prefill, num_tests=p.num_runs)
         kernel_names = bench_result.get_kernel_names()
         prefill_kernel_name_candidates = [
+            "gfx936_reusewide_prefill_kernel",
+            "mls_resident16_kernel",
             "flash_mla_dsa_prefill_h64_topk2048_fast_kernel",
             "flash_mla_dsa_prefill_h64_kernel",
             "flash_mla_dsa_prefill_h64_topk1024_kernel",
@@ -107,6 +109,9 @@ def run_test(p: TestParam) -> bool:
                 print(f"  - {kernel_name}")
         else:
             prefill_ans_time = bench_result.get_kernel_time(prefill_kernel_name)
+            if any("gfx936_merge_small_prefill" in name for name in kernel_names):
+                prefill_ans_time = bench_result.get_e2e_time(
+                    prefill_kernel_name, "gfx936_merge_small_prefill")
             prefill_flops = flops_and_mem_vol.fwd_flop / prefill_ans_time / 1e12
             prefill_mem_bw  = flops_and_mem_vol.fwd_mem_vol / prefill_ans_time / 1e12
             prefill_time_us = prefill_ans_time * 1e6
@@ -153,9 +158,6 @@ def get_gcn_arch_name() -> str:
 
 
 if __name__ == '__main__':
-    if get_gcn_arch_name() == "gfx928":
-        print("[WARNING] gfx928 architecture is not supported.")
-        exit(0) 
     device = torch.device("cuda:0")
     dtype = torch.bfloat16
     torch.set_default_dtype(dtype)
