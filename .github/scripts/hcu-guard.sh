@@ -50,7 +50,8 @@ if [[ "$state" == writable ]]; then
   if [[ "$1" == true ]]; then
     trap 'fail "Cannot isolate /ci_public. Remove the mount or make it read-only in the ARC job template."' ERR
   fi
-  unshare --user --map-root-user --mount --pid --fork --mount-proc bash -euc '
+  # ARC owns the Pod PID namespace and /proc. Only the mount view must change.
+  unshare --user --map-root-user --mount bash -euc '
     mount --make-rprivate /
     mount -t tmpfs -o ro,nosuid,nodev,noexec,size=4k tmpfs /ci_public
     [[ ! -w /ci_public ]]
