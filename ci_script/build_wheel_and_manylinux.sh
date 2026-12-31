@@ -29,28 +29,18 @@ NUMPY_VERSION="${NUMPY_VERSIONS[$PYTHON_VERSION]:-}"
 PANDAS_VERSION="${PANDAS_VERSIONS[$PYTHON_VERSION]:-}"
 echo "Python ${PYTHON_VERSION}: numpy ${NUMPY_VERSION:-auto}, pandas ${PANDAS_VERSION:-auto}"
 
-PIP_CONSTRAINT="${PIP_CONSTRAINT:-$(mktemp)}"
-export PIP_CONSTRAINT
-# Keep these constraints visible to later pip commands in the parent CI shell.
-printf '%s\n' "numpy${NUMPY_VERSION:+==${NUMPY_VERSION}}" "pandas${PANDAS_VERSION:+==${PANDAS_VERSION}}" > "${PIP_CONSTRAINT}"
-if [[ -n "${TORCH_VERSION:-}" ]]; then
-  printf 'torch==%s\n' "${TORCH_VERSION}" >> "${PIP_CONSTRAINT}"
+# Keep exact Torch and Triton pins supplied by the CI environment.
+if [[ -z "${PIP_CONSTRAINT:-}" ]]; then
+  PIP_CONSTRAINT=$(mktemp)
+  export PIP_CONSTRAINT
+  printf '%s\n' "numpy${NUMPY_VERSION:+==${NUMPY_VERSION}}" "pandas${PANDAS_VERSION:+==${PANDAS_VERSION}}" > "$PIP_CONSTRAINT"
+  if [[ -n "${TORCH_VERSION:-}" ]]; then
+    printf 'torch==%s\n' "$TORCH_VERSION" >> "$PIP_CONSTRAINT"
+  fi
 fi
-echo "Dependency constraints: $(tr '\n' ' ' < "${PIP_CONSTRAINT}")"
 
-"${PYTHON}" -m pip install "pandas${PANDAS_VERSION:+==${PANDAS_VERSION}}" -i https://pypi.tuna.tsinghua.edu.cn/simple/
-"${PYTHON}" -m pip install "numpy${NUMPY_VERSION:+==${NUMPY_VERSION}}" --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple/
-"${PYTHON}" -m pip install rich -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
-"${PYTHON}" -m pip install pyyaml -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
-"${PYTHON}" -m pip install hypothesis -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
-"${PYTHON}" -m pip install Ninja -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
-"${PYTHON}" -m pip install MonkeyType -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
-"${PYTHON}" -m pip install wheel -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
-"${PYTHON}" -m pip install packaging -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
-"${PYTHON}" -m pip install einops -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
-"${PYTHON}" -m pip install pytest -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
-"${PYTHON}" -m pip install auditwheel patchelf -i https://mirrors.huaweicloud.com/artifactory/pypi-public/simple
-"${PYTHON}" -m pip install setuptools==79.0.1 -i https://pypi.tuna.tsinghua.edu.cn/simple --force-reinstall
+"${PYTHON}" -m pip install "pandas${PANDAS_VERSION:+==${PANDAS_VERSION}}" "numpy${NUMPY_VERSION:+==${NUMPY_VERSION}}" \
+  rich pyyaml hypothesis ninja MonkeyType wheel packaging einops pytest auditwheel patchelf setuptools==79.0.1
 
 "${PYTHON}" -c "import numpy, pandas; pandas.DataFrame([{'ok': 1}]); print(f'numpy {numpy.__version__} / pandas {pandas.__version__} installed successfully')"
 

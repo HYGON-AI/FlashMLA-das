@@ -29,11 +29,19 @@ def counts(blob):
     return len(cases) - failed - errors - skipped, failed, errors, skipped
 
 
-def comment(pr, body):
+def publish(pr, body, verdict, ok, url):
     current = json.loads(api(f"pulls/{pr['number']}"))
     if current["state"] != "open" or current["head"]["sha"] != pr["head"]["sha"]:
         return
-    path = f"issues/{pr['number']}/comments"
+    update_comment(pr["number"], body)
+    api("check-runs", "-f", "name=FlashMLA HCU / JUnit", "-f", f"head_sha={pr['head']['sha']}",
+        "-f", "status=completed", "-f", "conclusion=" + ("success" if ok else "failure"),
+        "-f", f"details_url={url}", "-f", f"output[title]=FlashMLA HCU · {verdict}",
+        "-f", f"output[summary]={body}")
+
+
+def update_comment(number, body):
+    path = f"issues/{number}/comments"
     comments = json.loads(api(path, "--paginate", "--slurp"))
     for page in comments:
         for item in page:
@@ -79,7 +87,10 @@ if __name__ == "__main__":
                 rows.append(row + f" — | — | — | — | Invalid or incomplete {link} |")
                 ok = False
     verdict = "PASS" if ok else "FAILED / INCOMPLETE"
-    body = "\n".join([MARKER, f"### FlashMLA HCU · {verdict}", f"[Actions run]({url}) · {sha[:12]} · {result}", "",
+    revision = sha[:12]
+    if os.environ.get("MERGE_SHA"):
+        revision += " · merge " + os.environ["MERGE_SHA"][:12]
+    body = "\n".join([MARKER, f"### FlashMLA HCU · {verdict}", f"[Actions run]({url}) · {revision} · {result}", "",
                       "| Torch / Triton | HCU | Passed scripts | Failed | Errors | Skipped | Reports |",
                       "|---|---|---:|---:|---:|---:|---|", *rows])
     print(body)
@@ -87,6 +98,6 @@ if __name__ == "__main__":
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
         print(body, file=summary)
     if pr:
-        comment(pr, body)
+        publish(pr, body, verdict, ok, url)
     if not ok:
         sys.exit(1)

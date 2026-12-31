@@ -22,6 +22,8 @@ env:
 
 jobs:
   build:
+    env:
+      MAX_JOBS: '32'
     runs-on: hygon-build
     timeout-minutes: 180
     container:

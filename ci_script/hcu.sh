@@ -7,7 +7,9 @@ for url in "$PYPI_URL" "$AICC_INSTALLER_URL"; do
   echo "::add-mask::$url"
 done
 git config --global --add safe.directory "$PWD"
-git checkout -b ci-flashmla
+if [[ "$(git rev-parse --abbrev-ref HEAD)" == HEAD ]]; then
+  git checkout -b ci-flashmla
+fi
 curl -fsSL --retry 3 "$AICC_INSTALLER_URL" -o /tmp/hcu_llvm_installer.sh
 bash /tmp/hcu_llvm_installer.sh --major 2.0.0 --dtk-dir /opt/dtk
 # shellcheck source=/dev/null
@@ -38,7 +40,7 @@ fi
 python -m pip install --upgrade --force-reinstall --no-cache-dir --only-binary=optest \
   -i "${PYPI_URL%/}/open/deps/+simple/" --no-deps optest
 optest_version=$(python -c 'from importlib.metadata import version; print(version("optest"))')
-python -m pip install "optest==$optest_version"
+python -m pip install "optest==$optest_version" rich
 python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
 cd /tmp
 python -c 'import torch, flash_mla; assert torch.cuda.device_count() == 1; print(torch.cuda.get_device_name(0), flash_mla.__file__)'

@@ -58,12 +58,15 @@ jobs:
           gh workflow run hcu-ci.yml --repo "$GITHUB_REPOSITORY" --ref main -f "pr=$PR" -f "sha=$HEAD_SHA"
 
   approve:
+    outputs:
+      merge_sha: ${{ steps.integrate.outputs.merge_sha }}
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.repository == 'HYGON-AI/FlashMLA-das' && github.actor == 'github-actions[bot]'
     runs-on: ubuntu-latest
     steps:
-      - name: Revalidate the approved head and runner isolation
+      - name: Verify the approved head, runner policy and merge commit
+        id: integrate
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -92,6 +95,13 @@ jobs:
                 --jq .permission | grep -Ex 'admin|write|maintain'
             fi
           fi
+
+          # Test one immutable merge of the target and reviewed PR head in every job.
+          base=$(jq -er '.base.sha' <<<"$pr")
+          merge=$(jq -er '.merge_commit_sha' <<<"$pr")
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$merge" |
+            jq -e --arg base "$base" --arg head "$HEAD_SHA" '[.parents[].sha] == [$base, $head]'
+          echo "merge_sha=$merge" >> "$GITHUB_OUTPUT"
       - name: Check repository variables
         env:
           HARBOR_SITE: ${{ vars.HARBOR_SITE }}
@@ -110,7 +120,7 @@ jobs:
           - {torch: '2.11.0', triton: '3.6.0'}
     uses: ./.github/workflows/hcu-wheel.yml
     with:
-      source_sha: ${{ inputs.sha }}
+      source_sha: ${{ needs.approve.outputs.merge_sha }}
       torch: ${{ matrix.torch }}
       triton: ${{ matrix.triton }}
 
@@ -122,6 +132,7 @@ jobs:
       contents: read
       actions: read
       pull-requests: write
+      checks: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -130,5 +141,6 @@ jobs:
       - name: Summarize all four test jobs
         env:
           GH_TOKEN: ${{ github.token }}
+          MERGE_SHA: ${{ needs.approve.outputs.merge_sha }}
           RESULT: ${{ needs.dispatch.result == 'failure' && 'dispatch failed' || needs.approve.result == 'failure' && 'preflight failed' || needs.matrix.result }}
         run: python3 ci_script/pr_report.py
